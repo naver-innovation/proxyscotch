@@ -67,6 +67,7 @@ type Request struct {
 	Headers map[string]string
 	Data    string
 	Params  map[string]string
+	Mask    string // [wasl] 응답 본문을 가릴 마스킹 프로필. 비어 있으면 가리지 않는다 (mask.go)
 }
 
 type Response struct {
@@ -240,6 +241,8 @@ func Initialize(
 	accessToken = initialAccessToken
 	sessionFingerprint = uuid.New().String()
 	initPATFromEnv() // [wasl] CLI · CI 경로의 PAT 확인 (pat.go)
+	// [wasl] 요청한 호출의 응답 본문 마스킹 (mask.go)
+	initMaskFromEnv()
 
 	InfoLogger.Println("Starting proxy server...")
 	InfoLogger.Printf("Allowed origins: %v", allowedOrigins)
@@ -535,6 +538,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	// Log the proxied request details with sanitized input
 	InfoLogger.Printf("Proxying %s request from %s to %s", sanitizeLogInput(requestData.Method), clientIP, logURL(requestData.Url))
 	audit.method, audit.target = requestData.Method, requestData.Url
+	audit.maskProfile = maskAuditProfile(requestData.Mask) // [wasl] (mask.go)
 
 	// [wasl] CLI · CI 경로는 공용 토큰 대신 Hoppscotch PAT 로 인증한다 (pat.go)
 	if request.URL.Path == cliPath {
@@ -557,6 +561,20 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 			ErrorLogger.Printf("Failed to write unauthorized error: %v", err)
 		}
 		return
+	}
+
+	// [wasl] 가려 달라고 했는데 가릴 수 없으면(형식이 틀린 프로필, 마스킹이 꺼져 있음) 대상 API 를 부르기 전에 끝낸다 (mask.go)
+	if requestData.Mask != "" {
+		if message := checkMaskRequest(requestData.Mask); message != "" {
+			atomic.AddUint64(&totalErrors, 1)
+			ErrorLogger.Printf("Rejected mask request from %s: %s", clientIP, message)
+			audit.result = "mask_error"
+			_, err := fmt.Fprintln(response, proxyErrorBody(message))
+			if err != nil {
+				ErrorLogger.Printf("Failed to write error response: %v", err)
+			}
+			return
+		}
 	}
 
 	// Validate URL is not empty
@@ -756,6 +774,22 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 
 	responseData.Headers = headerToArray(proxyResponse.Header)
 	audit.result, audit.bytes = "ok", len(responseBytes)
+
+	// [wasl] mask 를 요청한 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)
+	if requestData.Mask != "" {
+		masked, maskErr := maskResponse(request.Context(), audit, requestData.Mask, proxyResponse.Header, responseBytes, responseData.Headers)
+		if maskErr != nil {
+			atomic.AddUint64(&totalErrors, 1)
+			ErrorLogger.Printf("Failed to mask response from %s: %v", logURL(proxyRequest.URL.String()), maskErr)
+			audit.result = "mask_error"
+			_, writeErr := fmt.Fprintln(response, proxyErrorBody(maskErr.message()))
+			if writeErr != nil {
+				ErrorLogger.Printf("Failed to write error response: %v", writeErr)
+			}
+			return
+		}
+		responseBytes = masked
+	}
 
 	if requestData.WantsBinary {
 		for _, bannedOutput := range bannedOutputs {
