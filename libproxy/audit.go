@@ -14,6 +14,9 @@ package libproxy
 //     프록시 전달에 성공해도 대상이 401 · 403 을 주면 denied, 그 밖의 4xx · 5xx 는 error 다.
 //   - target 은 대상 호스트와 앞단 프록시의 요청 ID(hopp_rid) - 경로 · 쿼리는 토큰이 남을 수 있어 쓰지 않는다.
 //   - src 는 앞단 프록시가 판정해 넘긴 출발지(hopp_src)다. IP 가 아니면 비운다.
+//
+// mask 를 요청한 호출은 Audit 줄 끝에 mask_profile · masked_total 을 더 쓴다(mask.go). 마스킹 실패는 result=mask_error 이고,
+// SIEM 줄은 그대로 아래 규칙을 따라 error 다.
 
 import (
 	"encoding/json"
@@ -49,6 +52,9 @@ type auditRecord struct {
 	status int
 	bytes  int
 	result string
+	// mask.go - 요청한 프로필(형식이 맞을 때만)과 마스킹 서비스가 알려 준 가린 건수
+	maskProfile string
+	maskedTotal *int
 }
 
 type auditLine struct {
@@ -65,6 +71,9 @@ type auditLine struct {
 	LatencyMs int64  `json:"latency_ms"`
 	Bytes     int    `json:"bytes"`
 	Result    string `json:"result"`
+	// mask 를 요청한 호출에만 쓴다. 기존 필드 뒤에 둔다(mask.go)
+	MaskProfile string `json:"mask_profile,omitempty"`
+	MaskedTotal *int   `json:"masked_total,omitempty"`
 }
 
 // siemLine 은 감사 수집 계약 형식이다. 첫 키가 siem_audit 이어야 수집되므로 키 순서를 struct 로 고정한다(map 은 키를 정렬한다).
@@ -114,6 +123,9 @@ func (a *auditRecord) emit() {
 		LatencyMs: time.Since(a.start).Milliseconds(),
 		Bytes:     a.bytes,
 		Result:    a.result,
+
+		MaskProfile: a.maskProfile,
+		MaskedTotal: a.maskedTotal,
 	})
 	if err != nil {
 		ErrorLogger.Printf("Failed to encode audit line: %v", err)

@@ -1,0 +1,227 @@
+package libproxy
+
+// [wasl] 요청한 호출의 응답 본문을 마스킹 서비스로 가린다.
+//
+// 호출자가 프록시 요청 JSON 에 mask(마스킹 프로필 이름, 예: log · extended)를 넣은 호출만 가린다. 웹 경로와 CLI · CI 경로(/cli)가 같다.
+// mask 가 없거나 빈 문자열이면 지금과 똑같이 동작하고 마스킹 서비스를 부르지 않는다.
+//   - PROXYSCOTCH_MASK_URL: 마스킹 서비스의 기준 주소(http 또는 https, 예: https://masking.example.com).
+//     비어 있으면 기능이 꺼져 있고, mask 가 든 요청은 대상 API 를 부르기 전에 오류로 끝낸다(가려 달라고 했는데 가릴 수 없다).
+//   - PROXYSCOTCH_MASK_TIMEOUT: 마스킹 호출 1건의 시간 상한(Go duration, 기본 6s - 마스킹 서비스 자체 상한이 5초다).
+//   - 프로필 이름은 [a-z0-9_-]{1,32} 만 받는다. 아니면 대상 API 를 부르기 전에 오류로 끝낸다.
+//   - 대상 응답 본문을 다 읽은 직후, banned-outputs 치환과 base64 변환(wantsBinary)보다 앞에서 POST <주소>/v1/mask?profile=<프로필> 로
+//     본문을 넘긴다. 대상의 상태 코드와 관계없이 부른다(오류 응답에도 개인정보가 있을 수 있다). 본문이 비었으면 부르지 않고 0건으로 친다.
+//     대상 응답의 Content-Type 과 Content-Encoding(값 전부)을 그대로 넘긴다. 처리 방식은 마스킹 서비스가 정하고, JSON · 글이 아닌
+//     본문(이진 응답)과 압축된 채로 온 본문은 마스킹 서비스가 415 로 거절하므로 오류다. 호출자가 Accept-Encoding 을 직접 보내지 않으면
+//     Go 클라이언트가 gzip 을 풀어 주므로, 압축된 채로 오는 것은 호출자가 Accept-Encoding 을 정한 경우다.
+//   - 상태 200 이고 X-PII-Profile 이 요청한 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과, 200 이 아닌 상태,
+//     프로필 불일치, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고 대상 본문은 어떤 부분도 내보내지 않는다. 문구에는 실패했다는 것과
+//     마스킹 서비스의 오류 코드만 싣는다: "(Proxy Error) Masking failed: <코드>", 코드가 없으면 "(Proxy Error) Masking failed.".
+//   - 돌려주는 headers: 대상이 보낸 X-PII-* 는 지우고(호출자가 이 헤더를 믿을 수 있게) 마스킹 응답의 X-PII-Profile · X-PII-Masked-Total ·
+//     X-PII-Masked · X-PII-Passthrough 를 넣는다(다른 헤더처럼 이름은 소문자). 본문이 비어 부르지 않았으면 X-PII-Profile 과
+//     X-PII-Masked-Total: 0 을 넣는다. Content-Length 는 가린 본문의 길이로 고친다(본문이 비어 바뀌지 않았으면 그대로 둔다 -
+//     HEAD 의 Content-Length 는 GET 본문의 길이다). 그 밖의 헤더는 그대로다 - 응답 헤더 값은 가리지 않는다.
+//   - Audit 줄에 mask_profile(요청한 프로필, 형식이 맞을 때만)과 masked_total(가린 건수, 가렸을 때만)을 더한다.
+//     실패는 result=mask_error 이고 SIEM 줄에서는 error 다.
+//     본문 · 가린 값 · 탐지된 값은 어디에도 기록하지 않는다.
+//   - 마스킹 호출은 HTTP(S)_PROXY(egress 프록시)를 타지 않고 바로 붙는다. 주소는 클러스터 안 서비스 주소나 내부 도메인일 수 있다.
+//     리다이렉트는 따라가지 않는다.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	maskURL     string // 마스킹 서비스의 기준 주소(끝의 / 없음). 비어 있으면 마스킹이 꺼져 있다
+	maskTimeout = 6 * time.Second
+	maskClient  = &http.Client{
+		Transport: maskTransport(),
+		// 3xx 도 200 이 아니므로 실패다. 따라가면 본문을 다른 곳에 다시 보낼 수 있다.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	maskProfileName = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+	maskErrorCode   = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+	// 마스킹 응답에서 호출자에게 넘기는 헤더
+	maskResponseHeaders = []string{"X-PII-Profile", "X-PII-Masked-Total", "X-PII-Masked", "X-PII-Passthrough"}
+)
+
+// maskTransport 는 기본 transport 에서 프록시만 뺀다. 마스킹 서비스는 egress 프록시(목적지 allowlist)를 거치지 않고 바로 부른다.
+func maskTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
+}
+
+// parseMaskEnv 는 PROXYSCOTCH_MASK_URL · PROXYSCOTCH_MASK_TIMEOUT 값을 확인한다. 주소가 비어 있으면 꺼진 것이다.
+func parseMaskEnv(rawURL, rawTimeout string) (string, time.Duration, error) {
+	timeout := 6 * time.Second
+	if rawURL == "" {
+		return "", timeout, nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", 0, fmt.Errorf("PROXYSCOTCH_MASK_URL must be an http(s) base URL such as https://masking.example.com, got %q", rawURL)
+	}
+	if rawTimeout != "" {
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			return "", 0, fmt.Errorf("PROXYSCOTCH_MASK_TIMEOUT must be a positive duration such as 6s, got %q", rawTimeout)
+		}
+		timeout = d
+	}
+	return strings.TrimRight(rawURL, "/"), timeout, nil
+}
+
+// initMaskFromEnv 는 PROXYSCOTCH_MASK_URL 이 있을 때만 마스킹을 켠다. 값이 잘못됐으면 기동을 멈춘다(조용히 꺼진 채로 뜨지 않게).
+func initMaskFromEnv() {
+	u, timeout, err := parseMaskEnv(os.Getenv("PROXYSCOTCH_MASK_URL"), os.Getenv("PROXYSCOTCH_MASK_TIMEOUT"))
+	if err != nil {
+		ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
+	}
+	maskURL, maskTimeout = u, timeout
+	if maskURL != "" {
+		InfoLogger.Printf("Response masking enabled for calls that ask for it: %s, timeout %s", logURL(maskURL), maskTimeout)
+	}
+}
+
+// maskAuditProfile 은 Audit 줄에 남길 프로필 이름이다. 형식이 맞지 않는 값은 클라이언트가 보낸 임의의 문자열이라 남기지 않는다.
+func maskAuditProfile(profile string) string {
+	if maskProfileName.MatchString(profile) {
+		return profile
+	}
+	return ""
+}
+
+// checkMaskRequest 는 mask 를 요청한 호출을 대상 API 를 부르기 전에 확인한다. 가릴 수 없으면 오류 문구를, 아니면 빈 문자열을 돌려준다.
+func checkMaskRequest(profile string) string {
+	if !maskProfileName.MatchString(profile) {
+		return "Invalid mask profile; use 1-32 characters of a-z, 0-9, _ and -."
+	}
+	if maskURL == "" {
+		return "Masking is not enabled on this proxy."
+	}
+	return ""
+}
+
+// maskError 는 마스킹 실패다. code 는 마스킹 서비스의 오류 코드(없으면 빈 문자열)로 호출자에게 가는 문구에 실린다.
+// reason 은 서버 로그용이고, 본문이나 마스킹 응답의 내용은 담지 않는다.
+type maskError struct {
+	code   string
+	reason string
+}
+
+func (e *maskError) Error() string {
+	if e.code != "" {
+		return e.reason + " (" + e.code + ")"
+	}
+	return e.reason
+}
+
+// message 는 호출자에게 돌려주는 문구다. 실패했다는 것과 마스킹 서비스의 오류 코드만 싣는다.
+func (e *maskError) message() string {
+	if e.code != "" {
+		return "Masking failed: " + e.code
+	}
+	return "Masking failed."
+}
+
+// maskResponse 는 대상 응답 본문을 마스킹 서비스가 가린 본문으로 바꾸고, 돌려줄 headers(headerToArray 결과)를 고친다.
+// 오류를 돌려주면 원문은 어디에도 내보내지 말고 오류의 message() 로 답한다.
+func maskResponse(ctx context.Context, a *auditRecord, profile string, upstream http.Header, body []byte, headers map[string]string) ([]byte, *maskError) {
+	masked, pii, err := callMaskService(ctx, profile, upstream, body)
+	if err != nil {
+		return nil, err
+	}
+	for k := range headers {
+		if strings.HasPrefix(strings.ToLower(k), "x-pii-") {
+			delete(headers, k)
+		}
+	}
+	for k, v := range pii {
+		headers[k] = v
+	}
+	if _, ok := headers["content-length"]; ok && len(body) > 0 {
+		headers["content-length"] = strconv.Itoa(len(masked))
+	}
+	if n, err := strconv.Atoi(pii["x-pii-masked-total"]); err == nil {
+		a.maskedTotal = &n
+	}
+	return masked, nil
+}
+
+// newMaskRequest 는 마스킹 서비스로 보내는 요청을 만든다. 마스킹 호출은 모두 이 함수로 만든다 -
+// 마스킹 서비스가 호출자를 확인하는 값(헤더 등)을 요구하게 되면 여기에 더한다.
+func newMaskRequest(ctx context.Context, profile string, upstream http.Header, body []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, maskURL+"/v1/mask?profile="+url.QueryEscape(profile), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range []string{"Content-Type", "Content-Encoding"} {
+		if v := upstream.Values(k); len(v) > 0 {
+			req.Header[k] = append([]string(nil), v...)
+		}
+	}
+	return req, nil
+}
+
+// callMaskService 는 본문을 마스킹 서비스에 한 번 넘겨 가린 본문과 넘겨줄 X-PII-* 헤더(소문자 이름)를 받는다.
+func callMaskService(ctx context.Context, profile string, upstream http.Header, body []byte) ([]byte, map[string]string, *maskError) {
+	if len(body) == 0 {
+		return body, map[string]string{"x-pii-profile": profile, "x-pii-masked-total": "0"}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, maskTimeout)
+	defer cancel()
+	req, err := newMaskRequest(ctx, profile, upstream, body)
+	if err != nil {
+		return nil, nil, &maskError{reason: logErr(err).Error()}
+	}
+	resp, err := maskClient.Do(req)
+	if err != nil {
+		return nil, nil, &maskError{reason: logErr(err).Error()}
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			ErrorLogger.Printf("Failed to close masking response body: %v", err)
+		}
+	}()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, &maskError{reason: "reading the masking response: " + err.Error()}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, &maskError{code: maskServiceErrorCode(out), reason: "masking service answered " + strconv.Itoa(resp.StatusCode)}
+	}
+	if resp.Header.Get("X-PII-Profile") != profile {
+		return nil, nil, &maskError{reason: "masking service answered with a profile other than the requested one"}
+	}
+	pii := map[string]string{}
+	for _, k := range maskResponseHeaders {
+		if v := resp.Header.Get(k); v != "" {
+			pii[strings.ToLower(k)] = v
+		}
+	}
+	return out, pii, nil
+}
+
+// maskServiceErrorCode 는 마스킹 서비스 오류 본문({"error":"<코드>","message":"..."})에서 코드만 꺼낸다. 이름 꼴이 아니면 버린다.
+func maskServiceErrorCode(body []byte) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &e) != nil || !maskErrorCode.MatchString(e.Error) {
+		return ""
+	}
+	return e.Error
+}
