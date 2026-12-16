@@ -7,6 +7,10 @@ package libproxy
 //   - PROXYSCOTCH_MASK_URL: 마스킹 서비스의 기준 주소(http 또는 https, 예: https://masking.example.com).
 //     비어 있으면 기능이 꺼져 있고, mask 가 든 요청은 대상 API 를 부르기 전에 오류로 끝낸다(가려 달라고 했는데 가릴 수 없다).
 //   - PROXYSCOTCH_MASK_TIMEOUT: 마스킹 호출 1건의 시간 상한(Go duration, 기본 6s - 마스킹 서비스 자체 상한이 5초다).
+//   - PROXYSCOTCH_MASK_TOKEN_FILE: 마스킹 서비스에 보낼 호출자 키(원래 키)가 든 파일 경로. 앞뒤 공백과 줄바꿈은 뗀다.
+//     시작할 때 한 번 읽고, 설정했는데 읽을 수 없거나 비었으면 시작하지 않는다. 키는 마스킹 호출에만 Authorization: Bearer <키> 로
+//     싣고 대상 API 로는 보내지 않으며, 로그와 오류 문구에 남기지 않는다. 파일이 바뀌어도 다시 읽지 않으므로 키를 바꾸면 다시 띄운다.
+//     설정하지 않으면 헤더를 보내지 않는다 - 인증을 요구하는 마스킹 서비스는 401 을 주므로 결과는 실패이고 원문은 나가지 않는다.
 //   - 프로필 이름은 [a-z0-9_-]{1,32} 만 받는다. 아니면 대상 API 를 부르기 전에 오류로 끝낸다.
 //   - 대상 응답 본문을 다 읽은 직후, banned-outputs 치환과 base64 변환(wantsBinary)보다 앞에서 POST <주소>/v1/mask?profile=<프로필> 로
 //     본문을 넘긴다. 대상의 상태 코드와 관계없이 부른다(오류 응답에도 개인정보가 있을 수 있다). 본문이 비었으면 부르지 않고 0건으로 친다.
@@ -16,6 +20,7 @@ package libproxy
 //   - 상태 200 이고 X-PII-Profile 이 요청한 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과, 200 이 아닌 상태,
 //     프로필 불일치, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고 대상 본문은 어떤 부분도 내보내지 않는다. 문구에는 실패했다는 것과
 //     마스킹 서비스의 오류 코드만 싣는다: "(Proxy Error) Masking failed: <코드>", 코드가 없으면 "(Proxy Error) Masking failed.".
+//     401 은 키 문제임을 알 수 있게 상태를 붙인다: "(Proxy Error) Masking failed: <코드, 없으면 unauthorized> (401)".
 //   - 돌려주는 headers: 대상이 보낸 X-PII-* 는 지우고(호출자가 이 헤더를 믿을 수 있게) 마스킹 응답의 X-PII-Profile · X-PII-Masked-Total ·
 //     X-PII-Masked · X-PII-Passthrough 를 넣는다(다른 헤더처럼 이름은 소문자). 본문이 비어 부르지 않았으면 X-PII-Profile 과
 //     X-PII-Masked-Total: 0 을 넣는다. Content-Length 는 가린 본문의 길이로 고친다(본문이 비어 바뀌지 않았으면 그대로 둔다 -
@@ -44,6 +49,7 @@ import (
 var (
 	maskURL     string // 마스킹 서비스의 기준 주소(끝의 / 없음). 비어 있으면 마스킹이 꺼져 있다
 	maskTimeout = 6 * time.Second
+	maskToken   string // 마스킹 서비스에 보낼 호출자 키. 비어 있으면 Authorization 헤더를 보내지 않는다. 어디에도 기록하지 않는다
 	maskClient  = &http.Client{
 		Transport: maskTransport(),
 		// 3xx 도 200 이 아니므로 실패다. 따라가면 본문을 다른 곳에 다시 보낼 수 있다.
@@ -84,15 +90,39 @@ func parseMaskEnv(rawURL, rawTimeout string) (string, time.Duration, error) {
 	return strings.TrimRight(rawURL, "/"), timeout, nil
 }
 
-// initMaskFromEnv 는 PROXYSCOTCH_MASK_URL 이 있을 때만 마스킹을 켠다. 값이 잘못됐으면 기동을 멈춘다(조용히 꺼진 채로 뜨지 않게).
+// readMaskToken 은 PROXYSCOTCH_MASK_TOKEN_FILE 의 키를 읽는다. 앞뒤 공백과 줄바꿈은 뗀다. 오류 문구에 파일 내용은 싣지 않는다.
+func readMaskToken(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("PROXYSCOTCH_MASK_TOKEN_FILE could not be read: %v", err)
+	}
+	token := strings.TrimSpace(string(b))
+	if token == "" {
+		return "", fmt.Errorf("PROXYSCOTCH_MASK_TOKEN_FILE %q is empty", path)
+	}
+	return token, nil
+}
+
+// initMaskFromEnv 는 PROXYSCOTCH_MASK_URL 이 있을 때만 마스킹을 켠다. 값이 잘못됐거나, PROXYSCOTCH_MASK_TOKEN_FILE 을 설정했는데
+// 읽을 수 없거나 비었으면 기동을 멈춘다(조용히 꺼진 채로, 또는 키 없이 뜨지 않게).
 func initMaskFromEnv() {
 	u, timeout, err := parseMaskEnv(os.Getenv("PROXYSCOTCH_MASK_URL"), os.Getenv("PROXYSCOTCH_MASK_TIMEOUT"))
 	if err != nil {
 		ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
 	}
-	maskURL, maskTimeout = u, timeout
+	token := ""
+	if path := os.Getenv("PROXYSCOTCH_MASK_TOKEN_FILE"); path != "" {
+		if token, err = readMaskToken(path); err != nil {
+			ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
+		}
+	}
+	maskURL, maskTimeout, maskToken = u, timeout, token
 	if maskURL != "" {
-		InfoLogger.Printf("Response masking enabled for calls that ask for it: %s, timeout %s", logURL(maskURL), maskTimeout)
+		key := "no key (PROXYSCOTCH_MASK_TOKEN_FILE is not set)"
+		if maskToken != "" {
+			key = "key from PROXYSCOTCH_MASK_TOKEN_FILE"
+		}
+		InfoLogger.Printf("Response masking enabled for calls that ask for it: %s, timeout %s, %s", logURL(maskURL), maskTimeout, key)
 	}
 }
 
@@ -116,9 +146,11 @@ func checkMaskRequest(profile string) string {
 }
 
 // maskError 는 마스킹 실패다. code 는 마스킹 서비스의 오류 코드(없으면 빈 문자열)로 호출자에게 가는 문구에 실린다.
-// reason 은 서버 로그용이고, 본문이나 마스킹 응답의 내용은 담지 않는다.
+// status 는 마스킹 서비스가 준 상태 코드이고 401 일 때만 문구에 싣는다. reason 은 서버 로그용이다.
+// 어느 것에도 본문, 마스킹 응답의 내용, 키를 담지 않는다.
 type maskError struct {
 	code   string
+	status int
 	reason string
 }
 
@@ -130,8 +162,16 @@ func (e *maskError) Error() string {
 }
 
 // message 는 호출자에게 돌려주는 문구다. 실패했다는 것과 마스킹 서비스의 오류 코드만 싣는다.
+// 401 은 키를 고쳐야 하는 실패라 그렇다는 것을 알 수 있게 상태를 붙인다.
 func (e *maskError) message() string {
-	if e.code != "" {
+	switch {
+	case e.status == http.StatusUnauthorized:
+		code := e.code
+		if code == "" {
+			code = "unauthorized"
+		}
+		return "Masking failed: " + code + " (401)"
+	case e.code != "":
 		return "Masking failed: " + e.code
 	}
 	return "Masking failed."
@@ -161,8 +201,8 @@ func maskResponse(ctx context.Context, a *auditRecord, profile string, upstream 
 	return masked, nil
 }
 
-// newMaskRequest 는 마스킹 서비스로 보내는 요청을 만든다. 마스킹 호출은 모두 이 함수로 만든다 -
-// 마스킹 서비스가 호출자를 확인하는 값(헤더 등)을 요구하게 되면 여기에 더한다.
+// newMaskRequest 는 마스킹 서비스로 보내는 요청을 만든다. 마스킹 호출은 모두 이 함수로 만든다.
+// 호출자 키(Authorization: Bearer)는 여기서만 싣는다 - 대상 API 로 가는 요청은 따로 만들므로 키가 실리지 않는다.
 func newMaskRequest(ctx context.Context, profile string, upstream http.Header, body []byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, maskURL+"/v1/mask?profile="+url.QueryEscape(profile), bytes.NewReader(body))
 	if err != nil {
@@ -172,6 +212,9 @@ func newMaskRequest(ctx context.Context, profile string, upstream http.Header, b
 		if v := upstream.Values(k); len(v) > 0 {
 			req.Header[k] = append([]string(nil), v...)
 		}
+	}
+	if maskToken != "" {
+		req.Header.Set("Authorization", "Bearer "+maskToken)
 	}
 	return req, nil
 }
@@ -201,7 +244,11 @@ func callMaskService(ctx context.Context, profile string, upstream http.Header, 
 		return nil, nil, &maskError{reason: "reading the masking response: " + err.Error()}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, &maskError{code: maskServiceErrorCode(out), reason: "masking service answered " + strconv.Itoa(resp.StatusCode)}
+		reason := "masking service answered " + strconv.Itoa(resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized && maskToken == "" {
+			reason += " (PROXYSCOTCH_MASK_TOKEN_FILE is not set)"
+		}
+		return nil, nil, &maskError{code: maskServiceErrorCode(out), status: resp.StatusCode, reason: reason}
 	}
 	if resp.Header.Get("X-PII-Profile") != profile {
 		return nil, nil, &maskError{reason: "masking service answered with a profile other than the requested one"}

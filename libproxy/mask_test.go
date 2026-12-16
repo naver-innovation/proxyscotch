@@ -10,6 +10,9 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,12 +24,15 @@ import (
 const (
 	maskMarker      = "zq7marker@example.com" // 대상 본문에 넣는 표식. 가린 결과나 오류 응답에 남으면 안 된다
 	maskReplacement = "[EMAIL]"
+	maskTestKey     = "fake-key-7Hq2Lw9Pz" // 지어낸 호출자 키. 마스킹 호출의 Authorization 말고는 어디에도 나오면 안 된다
 )
 
-// fakeMaskTarget 은 정해 둔 응답을 돌려주는 대상 API 다.
+// fakeMaskTarget 은 정해 둔 응답을 돌려주는 대상 API 다. 마지막 요청의 Authorization 을 남긴다.
 type fakeMaskTarget struct {
 	*httptest.Server
 	calls int32
+	mu    sync.Mutex
+	auth  []string
 }
 
 func newFakeMaskTarget(t *testing.T, status int, hdr http.Header, body string) *fakeMaskTarget {
@@ -34,6 +40,9 @@ func newFakeMaskTarget(t *testing.T, status int, hdr http.Header, body string) *
 	f := &fakeMaskTarget{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&f.calls, 1)
+		f.mu.Lock()
+		f.auth = r.Header.Values("Authorization")
+		f.mu.Unlock()
 		w.Header()["Date"] = nil // 응답을 두 번 비교할 때 달라지지 않게
 		for k, v := range hdr {
 			w.Header()[k] = v
@@ -50,11 +59,18 @@ func newFakeMaskTarget(t *testing.T, status int, hdr http.Header, body string) *
 
 func (f *fakeMaskTarget) count() int { return int(atomic.LoadInt32(&f.calls)) }
 
+func (f *fakeMaskTarget) lastAuth() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.auth
+}
+
 // maskSeen 은 가짜 마스킹 서비스가 받은 요청이다.
 type maskSeen struct {
 	method, path, profile, contentType string
 	contentEncoding                    []string
 	body                               string
+	authorization                      []string
 }
 
 // fakeMasker 는 가짜 마스킹 서비스다. reply 가 응답을 정한다.
@@ -73,7 +89,7 @@ func newFakeMasker(t *testing.T, reply func(w http.ResponseWriter, r *http.Reque
 		m.mu.Lock()
 		m.calls++
 		m.seen = maskSeen{r.Method, r.URL.Path, r.URL.Query().Get("profile"), r.Header.Get("Content-Type"),
-			r.Header.Values("Content-Encoding"), string(body)}
+			r.Header.Values("Content-Encoding"), string(body), r.Header.Values("Authorization")}
 		m.mu.Unlock()
 		reply(w, r, body)
 	}))
@@ -123,13 +139,25 @@ func maskLikeService(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 }
 
-// withMask 는 마스킹 주소를 붙이고 테스트가 끝나면 되돌린다. 빈 문자열이면 마스킹이 꺼진 배포다.
+// maskLikeServiceWithKey 는 인증을 켠 마스킹 서비스다. Authorization: Bearer <key> 가 아니면 401 과 WWW-Authenticate: Bearer 로 답한다.
+func maskLikeServiceWithKey(key string) func(w http.ResponseWriter, r *http.Request, body []byte) {
+	return func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			maskReplyError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		maskLikeService(w, r, body)
+	}
+}
+
+// withMask 는 마스킹 주소를 붙이고(키는 없음) 테스트가 끝나면 되돌린다. 빈 문자열이면 마스킹이 꺼진 배포다.
 func withMask(t *testing.T, base string) {
 	t.Helper()
 	t.Setenv("PROXYSCOTCH_ALLOW_LOOPBACK_TARGETS", "true") // 가짜 대상이 127.0.0.1 이다
-	oldURL, oldTimeout := maskURL, maskTimeout
-	maskURL, maskTimeout = base, 6*time.Second
-	t.Cleanup(func() { maskURL, maskTimeout = oldURL, oldTimeout })
+	oldURL, oldTimeout, oldToken := maskURL, maskTimeout, maskToken
+	maskURL, maskTimeout, maskToken = base, 6*time.Second, ""
+	t.Cleanup(func() { maskURL, maskTimeout, maskToken = oldURL, oldTimeout, oldToken })
 }
 
 // maskResult 는 프록시 호출 한 번의 결과다. 응답 원문, Audit 줄 원문, SIEM 줄 원문, 텍스트 로그를 담는다.
@@ -373,6 +401,11 @@ func TestMaskFailuresNeverReturnTheBody(t *testing.T) {
 		{name: "503", contentType: "application/json", mask: "log",
 			reply:   func(w http.ResponseWriter, r *http.Request, body []byte) { maskReplyError(w, 503, "busy") },
 			message: "(Proxy Error) Masking failed: busy", targetCalls: 1},
+		{name: "401 without a key", contentType: "application/json", mask: "log", reply: maskLikeServiceWithKey(maskTestKey),
+			message: "(Proxy Error) Masking failed: unauthorized (401)", targetCalls: 1},
+		{name: "401 without an error body", contentType: "application/json", mask: "log",
+			reply:   func(w http.ResponseWriter, r *http.Request, body []byte) { w.WriteHeader(http.StatusUnauthorized) },
+			message: "(Proxy Error) Masking failed: unauthorized (401)", targetCalls: 1},
 		{name: "error code that is not a name", contentType: "application/json", mask: "log",
 			reply:   func(w http.ResponseWriter, r *http.Request, body []byte) { maskReplyError(w, 400, maskMarker) },
 			message: "(Proxy Error) Masking failed.", targetCalls: 1},
@@ -596,5 +629,168 @@ func TestParseMaskEnv(t *testing.T) {
 		if _, _, err := parseMaskEnv(c[0], c[1]); err == nil {
 			t.Errorf("parseMaskEnv(%q, %q) must fail", c[0], c[1])
 		}
+	}
+}
+
+// assertNoKey 는 응답 · 기록 어디에도 호출자 키가 없는지 본다.
+func (r maskResult) assertNoKey(t *testing.T) {
+	t.Helper()
+	for where, s := range map[string]string{"response": r.raw, "audit line": r.audit, "siem line": r.siem, "logs": r.logs} {
+		if strings.Contains(s, maskTestKey) {
+			t.Errorf("%s leaks the masking key: %s", where, s)
+		}
+	}
+}
+
+// 호출자 키는 마스킹 호출에만 실리고 대상 API 로는 가지 않는다. 호출자가 대상에 보내는 Authorization 은 그대로 간다.
+func TestMaskKeyOnlyOnMaskingCall(t *testing.T) {
+	m := newFakeMasker(t, maskLikeServiceWithKey(maskTestKey))
+	withMask(t, m.URL)
+	maskToken = maskTestKey
+	target := newFakeMaskTarget(t, http.StatusOK, http.Header{"Content-Type": {"application/json"}}, maskJSONBody)
+	for _, c := range []struct {
+		name       string
+		headers    map[string]string
+		targetAuth []string
+	}{
+		{"caller sends no Authorization", nil, nil},
+		{"caller sends its own Authorization", map[string]string{"Authorization": "Bearer caller-own-fictional"}, []string{"Bearer caller-own-fictional"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, path := range []string{"/", "/cli"} {
+				if path == "/cli" {
+					now := time.Now()
+					withPAT(t, &fakePATs{owners: map[string]*patOwner{strings.TrimPrefix(testPATGood, "pat-"): goodOwner(now, 30)}}, now)
+				}
+				r := maskCall(t, Request{Url: target.URL + "/x", Method: "GET", Mask: "log", Headers: c.headers, AccessToken: testPATGood}, path)
+				if resp := r.response(t); resp.Data != strings.ReplaceAll(maskJSONBody, maskMarker, maskReplacement) {
+					t.Errorf("%s: data = %q", path, resp.Data)
+				}
+				if got := m.last().authorization; len(got) != 1 || got[0] != "Bearer "+maskTestKey {
+					t.Errorf("%s: masking call Authorization = %q", path, got)
+				}
+				if got := target.lastAuth(); strings.Join(got, "|") != strings.Join(c.targetAuth, "|") {
+					t.Errorf("%s: target Authorization = %q, want %q", path, got, c.targetAuth)
+				}
+				r.assertNoKey(t)
+			}
+		})
+	}
+}
+
+// 키를 설정하지 않으면 Authorization 헤더를 보내지 않는다. 인증을 켠 마스킹 서비스는 401 을 주고, 원문은 나가지 않는다.
+func TestMaskWithoutKeySendsNoHeader(t *testing.T) {
+	m := newFakeMasker(t, maskLikeServiceWithKey(maskTestKey))
+	withMask(t, m.URL)
+	target := newFakeMaskTarget(t, http.StatusOK, http.Header{"Content-Type": {"application/json"}}, maskJSONBody)
+	r := maskCall(t, Request{Url: target.URL + "/x", Method: "GET", Mask: "log"}, "/")
+	if got := m.last().authorization; len(got) != 0 {
+		t.Errorf("masking call without a key sent Authorization %q", got)
+	}
+	if got := r.errorMessage(t); got != "(Proxy Error) Masking failed: unauthorized (401)" {
+		t.Errorf("message = %q", got)
+	}
+	if !strings.Contains(r.logs, "PROXYSCOTCH_MASK_TOKEN_FILE is not set") {
+		t.Errorf("the log should say that no key is configured: %s", r.logs)
+	}
+	r.assertNoTargetBody(t, maskJSONBody)
+}
+
+// 틀린 키로 401 을 받으면 원문 대신 401 이라는 것만 알리고, 키는 응답 · 기록 어디에도 남기지 않는다.
+func TestMaskWrongKey401(t *testing.T) {
+	m := newFakeMasker(t, maskLikeServiceWithKey("fake-other-key-Qp3"))
+	withMask(t, m.URL)
+	maskToken = maskTestKey
+	target := newFakeMaskTarget(t, http.StatusOK, http.Header{"Content-Type": {"application/json"}}, maskJSONBody)
+	for _, binary := range []bool{false, true} {
+		r := maskCall(t, Request{Url: target.URL + "/x", Method: "GET", Mask: "log", WantsBinary: binary}, "/")
+		if got := r.errorMessage(t); got != "(Proxy Error) Masking failed: unauthorized (401)" {
+			t.Errorf("wantsBinary=%v: message = %q", binary, got)
+		}
+		if a, _ := r.auditFields(t); a["result"] != "mask_error" {
+			t.Errorf("wantsBinary=%v: audit result = %v", binary, a["result"])
+		}
+		if strings.Contains(r.logs, "PROXYSCOTCH_MASK_TOKEN_FILE is not set") {
+			t.Errorf("a key was configured: %s", r.logs)
+		}
+		r.assertNoTargetBody(t, maskJSONBody)
+		r.assertNoKey(t)
+	}
+}
+
+func TestReadMaskToken(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for content, want := range map[string]string{maskTestKey: maskTestKey, "  " + maskTestKey + " \r\n\n": maskTestKey, "\t" + maskTestKey + "\n": maskTestKey} {
+		if got, err := readMaskToken(write("key", content)); err != nil || got != want {
+			t.Errorf("readMaskToken(%q) = %q, %v", content, got, err)
+		}
+	}
+	for name, path := range map[string]string{"missing": filepath.Join(dir, "missing"), "empty": write("empty", ""),
+		"only whitespace": write("blank", " \n\t\r\n"), "directory": dir} {
+		if _, err := readMaskToken(path); err == nil || !strings.Contains(err.Error(), "PROXYSCOTCH_MASK_TOKEN_FILE") {
+			t.Errorf("%s: want an error naming PROXYSCOTCH_MASK_TOKEN_FILE, got %v", name, err)
+		}
+	}
+}
+
+// PROXYSCOTCH_MASK_TOKEN_FILE 을 설정했는데 읽을 수 없거나 비었으면 시작하지 않는다. initMaskFromEnv 는 log.Fatal 로 멈추므로
+// 테스트 바이너리를 자식 프로세스로 다시 띄워 종료 코드를 본다.
+func TestMaskTokenFileRefusesStart(t *testing.T) {
+	if os.Getenv("PROXYSCOTCH_MASK_INIT_CHILD") == "1" {
+		initMaskFromEnv()
+		os.Stdout.WriteString("STARTED\n")
+		return
+	}
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty")
+	blank := filepath.Join(dir, "blank")
+	good := filepath.Join(dir, "good")
+	for p, content := range map[string]string{empty: "", blank: "\n  \n", good: maskTestKey + "\n"} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name, url, file string
+		start           bool
+	}{
+		{"missing file", "https://masking.example.com", filepath.Join(dir, "missing"), false},
+		{"empty file", "https://masking.example.com", empty, false},
+		{"only whitespace", "https://masking.example.com", blank, false},
+		{"missing file, masking off", "", filepath.Join(dir, "missing"), false},
+		{"readable key", "https://masking.example.com", good, true},
+		{"not set", "https://masking.example.com", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMaskTokenFileRefusesStart$", "-test.count=1")
+			cmd.Dir = dir // 자식이 만드는 logs 폴더를 임시 폴더에 둔다
+			for _, e := range os.Environ() {
+				if !strings.HasPrefix(e, "PROXYSCOTCH_MASK_") {
+					cmd.Env = append(cmd.Env, e)
+				}
+			}
+			cmd.Env = append(cmd.Env, "PROXYSCOTCH_MASK_INIT_CHILD=1", "PROXYSCOTCH_MASK_URL="+c.url)
+			if c.file != "" {
+				cmd.Env = append(cmd.Env, "PROXYSCOTCH_MASK_TOKEN_FILE="+c.file)
+			}
+			out, err := cmd.CombinedOutput()
+			started := err == nil && strings.Contains(string(out), "STARTED")
+			if started != c.start {
+				t.Errorf("started = %v, want %v (err %v): %s", started, c.start, err, out)
+			}
+			if !c.start && !strings.Contains(string(out), "PROXYSCOTCH_MASK_TOKEN_FILE") {
+				t.Errorf("the refusal should name PROXYSCOTCH_MASK_TOKEN_FILE: %s", out)
+			}
+			if strings.Contains(string(out), maskTestKey) {
+				t.Errorf("startup output leaks the key: %s", out)
+			}
+		})
 	}
 }
