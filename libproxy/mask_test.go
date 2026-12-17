@@ -151,13 +151,13 @@ func maskLikeServiceWithKey(key string) func(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-// withMask 는 마스킹 주소를 붙이고(키는 없음) 테스트가 끝나면 되돌린다. 빈 문자열이면 마스킹이 꺼진 배포다.
+// withMask 는 마스킹 주소를 붙이고(키와 기본 프로필은 없음) 테스트가 끝나면 되돌린다. 빈 문자열이면 마스킹이 꺼진 배포다.
 func withMask(t *testing.T, base string) {
 	t.Helper()
 	t.Setenv("PROXYSCOTCH_ALLOW_LOOPBACK_TARGETS", "true") // 가짜 대상이 127.0.0.1 이다
-	oldURL, oldTimeout, oldToken := maskURL, maskTimeout, maskToken
-	maskURL, maskTimeout, maskToken = base, 6*time.Second, ""
-	t.Cleanup(func() { maskURL, maskTimeout, maskToken = oldURL, oldTimeout, oldToken })
+	oldURL, oldTimeout, oldToken, oldDefault := maskURL, maskTimeout, maskToken, maskDefault
+	maskURL, maskTimeout, maskToken, maskDefault = base, 6*time.Second, "", ""
+	t.Cleanup(func() { maskURL, maskTimeout, maskToken, maskDefault = oldURL, oldTimeout, oldToken, oldDefault })
 }
 
 // maskResult 는 프록시 호출 한 번의 결과다. 응답 원문, Audit 줄 원문, SIEM 줄 원문, 텍스트 로그를 담는다.
@@ -181,12 +181,18 @@ func maskCall(t *testing.T, req Request, path string) maskResult {
 // maskCallRaw 는 프록시 요청 JSON 을 그대로 보낸다.
 func maskCallRaw(t *testing.T, body string, path string) maskResult {
 	t.Helper()
+	return maskCallMethod(t, "POST", body, path)
+}
+
+// maskCallMethod 는 method 와 본문을 정해 프록시를 부른다.
+func maskCallMethod(t *testing.T, method, body, path string) maskResult {
+	t.Helper()
 	var auditBuf, siemBuf, logBuf bytes.Buffer
 	oa, osi, oi, oe, od := auditOut, siemOut, InfoLogger, ErrorLogger, DebugLogger
 	auditOut, siemOut = log.New(&auditBuf, "", 0), log.New(&siemBuf, "", 0)
 	InfoLogger, ErrorLogger, DebugLogger = log.New(&logBuf, "INFO: ", 0), log.New(&logBuf, "ERROR: ", 0), log.New(&logBuf, "DEBUG: ", 0)
 	defer func() { auditOut, siemOut, InfoLogger, ErrorLogger, DebugLogger = oa, osi, oi, oe, od }()
-	r := httptest.NewRequest("POST", path, strings.NewReader(body))
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.Header.Set("Origin", "validorigin1.com")
 	r.Header.Set("X-Forwarded-Email", "dev@example.com")
 	w := httptest.NewRecorder()
@@ -361,18 +367,21 @@ func TestMaskOnCLIPath(t *testing.T) {
 	}
 }
 
+// maskFailure 는 마스킹이 실패하는 경우 하나다.
+type maskFailure struct {
+	name        string
+	contentType string
+	mask        string
+	reply       func(w http.ResponseWriter, r *http.Request, body []byte) // 가짜 마스킹 서비스의 응답
+	maskURL     string                                                    // 비어 있으면 가짜 서비스 주소, "-" 이면 마스킹이 꺼진 배포
+	timeout     time.Duration
+	message     string
+	targetCalls int
+}
+
 func TestMaskFailuresNeverReturnTheBody(t *testing.T) {
 	redirectTo := newFakeMaskTarget(t, http.StatusOK, nil, "redirected")
-	cases := []struct {
-		name        string
-		contentType string
-		mask        string
-		reply       func(w http.ResponseWriter, r *http.Request, body []byte) // 가짜 마스킹 서비스의 응답
-		maskURL     string                                                    // 비어 있으면 가짜 서비스 주소, "-" 이면 마스킹이 꺼진 배포
-		timeout     time.Duration
-		message     string
-		targetCalls int
-	}{
+	cases := []maskFailure{
 		{name: "mask URL not set", contentType: "application/json", mask: "log", maskURL: "-",
 			message: "(Proxy Error) Masking is not enabled on this proxy.", targetCalls: 0},
 		{name: "invalid profile upper case", contentType: "application/json", mask: "LOG", reply: maskLikeService,
@@ -401,6 +410,9 @@ func TestMaskFailuresNeverReturnTheBody(t *testing.T) {
 		{name: "503", contentType: "application/json", mask: "log",
 			reply:   func(w http.ResponseWriter, r *http.Request, body []byte) { maskReplyError(w, 503, "busy") },
 			message: "(Proxy Error) Masking failed: busy", targetCalls: 1},
+		{name: "413 body too large", contentType: "application/json", mask: "log",
+			reply:   func(w http.ResponseWriter, r *http.Request, body []byte) { maskReplyError(w, 413, "body_too_large") },
+			message: "(Proxy Error) Masking failed: body_too_large", targetCalls: 1},
 		{name: "401 without a key", contentType: "application/json", mask: "log", reply: maskLikeServiceWithKey(maskTestKey),
 			message: "(Proxy Error) Masking failed: unauthorized (401)", targetCalls: 1},
 		{name: "401 without an error body", contentType: "application/json", mask: "log",
@@ -428,56 +440,77 @@ func TestMaskFailuresNeverReturnTheBody(t *testing.T) {
 				http.Redirect(w, r, redirectTo.URL+"/elsewhere", http.StatusTemporaryRedirect)
 			}, message: "(Proxy Error) Masking failed.", targetCalls: 1},
 	}
+	// 대상 API 를 부른 뒤의 실패는 PROXYSCOTCH_MASK_DEFAULT 로 가리는 호출(mask 없음)에서도 같아야 한다.
+	// 대상을 부르기 전의 실패(형식이 틀린 프로필, 마스킹이 꺼져 있음)는 기본 프로필이 있으면 시작할 때 막힌다(TestMaskDefaultRefusesStart).
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			var m *fakeMasker
-			switch {
-			case c.maskURL == "-":
-				withMask(t, "")
-			case c.maskURL != "":
-				withMask(t, c.maskURL)
-			default:
-				m = newFakeMasker(t, c.reply)
-				withMask(t, m.URL)
+		for _, viaDefault := range []bool{false, true} {
+			if viaDefault && c.targetCalls == 0 {
+				continue
 			}
-			if c.timeout > 0 {
-				maskTimeout = c.timeout
+			name := c.name
+			if viaDefault {
+				name += " via PROXYSCOTCH_MASK_DEFAULT"
 			}
-			hdr := http.Header{}
-			if c.contentType != "" {
-				hdr.Set("Content-Type", c.contentType)
-			} else {
-				hdr["Content-Type"] = nil // Go 서버가 내용을 보고 정하지 않게
-			}
-			target := newFakeMaskTarget(t, http.StatusOK, hdr, maskJSONBody)
-			for _, binary := range []bool{false, true} {
-				before := target.count()
-				r := maskCall(t, Request{Url: target.URL + "/x", Method: "GET", WantsBinary: binary, Mask: c.mask}, "/")
-				if got := r.errorMessage(t); got != c.message {
-					t.Errorf("wantsBinary=%v: message = %q, want %q", binary, got, c.message)
-				}
-				if got := target.count() - before; got != c.targetCalls {
-					t.Errorf("wantsBinary=%v: target called %d times, want %d", binary, got, c.targetCalls)
-				}
-				r.assertNoTargetBody(t, maskJSONBody)
-				if c.targetCalls == 0 && m != nil && m.count() != 0 {
-					t.Errorf("masking service called for a request rejected before the target")
-				}
-				a, _ := r.auditFields(t)
-				if a["result"] != "mask_error" {
-					t.Errorf("audit result = %v, want mask_error", a["result"])
-				}
-				if _, ok := a["masked_total"]; ok {
-					t.Errorf("audit line has masked_total on failure: %s", r.audit)
-				}
-				if s := siemFields(t, r.siem); s["result"] != "error" {
-					t.Errorf("siem result = %q, want error", s["result"])
-				}
-			}
-			if redirectTo.count() != 0 {
-				t.Errorf("masking client followed a redirect")
-			}
-		})
+			t.Run(name, func(t *testing.T) { maskFailureCase(t, c, viaDefault, redirectTo) })
+		}
+	}
+}
+
+// maskFailureCase 는 실패 경우 하나를 돌린다. viaDefault 면 c.mask 를 기본 프로필로 두고 mask 없이 부른다.
+func maskFailureCase(t *testing.T, c maskFailure, viaDefault bool, redirectTo *fakeMaskTarget) {
+	var m *fakeMasker
+	switch {
+	case c.maskURL == "-":
+		withMask(t, "")
+	case c.maskURL != "":
+		withMask(t, c.maskURL)
+	default:
+		m = newFakeMasker(t, c.reply)
+		withMask(t, m.URL)
+	}
+	if c.timeout > 0 {
+		maskTimeout = c.timeout
+	}
+	mask := c.mask
+	if viaDefault {
+		maskDefault, mask = c.mask, ""
+	}
+	hdr := http.Header{}
+	if c.contentType != "" {
+		hdr.Set("Content-Type", c.contentType)
+	} else {
+		hdr["Content-Type"] = nil // Go 서버가 내용을 보고 정하지 않게
+	}
+	target := newFakeMaskTarget(t, http.StatusOK, hdr, maskJSONBody)
+	for _, binary := range []bool{false, true} {
+		before := target.count()
+		r := maskCall(t, Request{Url: target.URL + "/x", Method: "GET", WantsBinary: binary, Mask: mask}, "/")
+		if got := r.errorMessage(t); got != c.message {
+			t.Errorf("wantsBinary=%v: message = %q, want %q", binary, got, c.message)
+		}
+		if got := target.count() - before; got != c.targetCalls {
+			t.Errorf("wantsBinary=%v: target called %d times, want %d", binary, got, c.targetCalls)
+		}
+		r.assertNoTargetBody(t, maskJSONBody)
+		if c.targetCalls == 0 && m != nil && m.count() != 0 {
+			t.Errorf("masking service called for a request rejected before the target")
+		}
+		a, _ := r.auditFields(t)
+		if a["result"] != "mask_error" {
+			t.Errorf("audit result = %v, want mask_error", a["result"])
+		}
+		if _, ok := a["masked_total"]; ok {
+			t.Errorf("audit line has masked_total on failure: %s", r.audit)
+		}
+		if viaDefault && (a["mask_profile"] != c.mask || a["mask_default"] != true) {
+			t.Errorf("audit line must name the default profile it tried: %s", r.audit)
+		}
+		if s := siemFields(t, r.siem); s["result"] != "error" {
+			t.Errorf("siem result = %q, want error", s["result"])
+		}
+	}
+	if redirectTo.count() != 0 {
+		t.Errorf("masking client followed a redirect")
 	}
 }
 

@@ -1,9 +1,18 @@
 package libproxy
 
-// [wasl] 요청한 호출의 응답 본문을 마스킹 서비스로 가린다.
+// [wasl] 프록시한 호출의 응답 본문을 마스킹 서비스로 가린다.
 //
-// 호출자가 프록시 요청 JSON 에 mask(마스킹 프로필 이름, 예: log · extended)를 넣은 호출만 가린다. 웹 경로와 CLI · CI 경로(/cli)가 같다.
-// mask 가 없거나 빈 문자열이면 지금과 똑같이 동작하고 마스킹 서비스를 부르지 않는다.
+// 어느 호출을 어느 프로필로 가릴지는 PROXYSCOTCH_MASK_DEFAULT 로 정한다. 웹 경로와 CLI · CI 경로(/cli)가 같다.
+//   - PROXYSCOTCH_MASK_DEFAULT(마스킹 프로필 이름)를 설정하면 대상 API 로 프록시하는 모든 호출의 응답 본문을 그 프로필로 가린다.
+//     프로필은 서버가 정하고, 호출자가 가리기를 끄는 길은 없다. 요청 JSON 의 mask 가 없거나, 비었거나, 기본 프로필과 같으면
+//     기본 프로필로 가린다. 다른 이름이면 대상 API 를 부르기 전에 거절한다(result=denied_mask_profile, SIEM 줄에서는 denied) -
+//     호출자가 더 약한 프로필을 골라 덜 가리는 길을 막는다. 문구는 서버가 프로필을 정한다는 것과 받는 이름을 알린다:
+//     "(Proxy Error) Mask profile is set by this proxy: every response is masked with "<기본 프로필>". Omit mask or set it to "<기본 프로필>"."
+//     설정했는데 빈 값이거나, 프로필 이름 형식이 틀리거나, PROXYSCOTCH_MASK_URL 이 비어 있으면 시작하지 않는다(조용히 꺼진 채로 뜨지 않게).
+//   - 설정하지 않으면 호출자가 요청 JSON 에 mask(프로필 이름, 예: log · extended)를 넣은 호출만 가린다. mask 가 없거나 빈 문자열이면
+//     원문을 돌려주고 마스킹 서비스를 부르지 않는다.
+//   - 대상 API 를 부르지 않는 경로(OPTIONS, POST 가 아닌 세션 지문 조회, /health, /metrics)와, 대상 API 를 부르기 전에 끝나는
+//     거부(출처 · 토큰 · PAT · 목적지)는 가리기와 관계없이 지금과 같다. 프로필 확인은 인증 다음, 대상 API 를 부르기 전에 한다.
 //   - PROXYSCOTCH_MASK_URL: 마스킹 서비스의 기준 주소(http 또는 https, 예: https://masking.example.com).
 //     비어 있으면 기능이 꺼져 있고, mask 가 든 요청은 대상 API 를 부르기 전에 오류로 끝낸다(가려 달라고 했는데 가릴 수 없다).
 //   - PROXYSCOTCH_MASK_TIMEOUT: 마스킹 호출 1건의 시간 상한(Go duration, 기본 6s - 마스킹 서비스 자체 상한이 5초다).
@@ -11,13 +20,14 @@ package libproxy
 //     시작할 때 한 번 읽고, 설정했는데 읽을 수 없거나 비었으면 시작하지 않는다. 키는 마스킹 호출에만 Authorization: Bearer <키> 로
 //     싣고 대상 API 로는 보내지 않으며, 로그와 오류 문구에 남기지 않는다. 파일이 바뀌어도 다시 읽지 않으므로 키를 바꾸면 다시 띄운다.
 //     설정하지 않으면 헤더를 보내지 않는다 - 인증을 요구하는 마스킹 서비스는 401 을 주므로 결과는 실패이고 원문은 나가지 않는다.
-//   - 프로필 이름은 [a-z0-9_-]{1,32} 만 받는다. 아니면 대상 API 를 부르기 전에 오류로 끝낸다.
+//   - 프로필 이름은 [a-z0-9_-]{1,32} 만 받는다. 기본 프로필이 없을 때 요청의 mask 가 이 꼴이 아니면 대상 API 를 부르기 전에 오류로 끝낸다.
 //   - 대상 응답 본문을 다 읽은 직후, banned-outputs 치환과 base64 변환(wantsBinary)보다 앞에서 POST <주소>/v1/mask?profile=<프로필> 로
 //     본문을 넘긴다. 대상의 상태 코드와 관계없이 부른다(오류 응답에도 개인정보가 있을 수 있다). 본문이 비었으면 부르지 않고 0건으로 친다.
 //     대상 응답의 Content-Type 과 Content-Encoding(값 전부)을 그대로 넘긴다. 처리 방식은 마스킹 서비스가 정하고, JSON · 글이 아닌
 //     본문(이진 응답)과 압축된 채로 온 본문은 마스킹 서비스가 415 로 거절하므로 오류다. 호출자가 Accept-Encoding 을 직접 보내지 않으면
 //     Go 클라이언트가 gzip 을 풀어 주므로, 압축된 채로 오는 것은 호출자가 Accept-Encoding 을 정한 경우다.
-//   - 상태 200 이고 X-PII-Profile 이 요청한 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과, 200 이 아닌 상태,
+//     기본 프로필이 있으면 이진 응답(파일 내려받기 등)도 모두 이 실패가 된다 - 가리지 못한 본문은 내보내지 않는다.
+//   - 상태 200 이고 X-PII-Profile 이 이 호출의 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과, 200 이 아닌 상태,
 //     프로필 불일치, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고 대상 본문은 어떤 부분도 내보내지 않는다. 문구에는 실패했다는 것과
 //     마스킹 서비스의 오류 코드만 싣는다: "(Proxy Error) Masking failed: <코드>", 코드가 없으면 "(Proxy Error) Masking failed.".
 //     401 은 키 문제임을 알 수 있게 상태를 붙인다: "(Proxy Error) Masking failed: <코드, 없으면 unauthorized> (401)".
@@ -25,9 +35,13 @@ package libproxy
 //     X-PII-Masked · X-PII-Passthrough 를 넣는다(다른 헤더처럼 이름은 소문자). 본문이 비어 부르지 않았으면 X-PII-Profile 과
 //     X-PII-Masked-Total: 0 을 넣는다. Content-Length 는 가린 본문의 길이로 고친다(본문이 비어 바뀌지 않았으면 그대로 둔다 -
 //     HEAD 의 Content-Length 는 GET 본문의 길이다). 그 밖의 헤더는 그대로다 - 응답 헤더 값은 가리지 않는다.
-//   - Audit 줄에 mask_profile(요청한 프로필, 형식이 맞을 때만)과 masked_total(가린 건수, 가렸을 때만)을 더한다.
-//     실패는 result=mask_error 이고 SIEM 줄에서는 error 다.
-//     본문 · 가린 값 · 탐지된 값은 어디에도 기록하지 않는다.
+//   - Audit 줄에 mask_profile 과 masked_total(가린 건수, 가렸을 때만)을 더한다. 실패는 result=mask_error 이고 SIEM 줄에서는 error 다.
+//     mask_profile 은 이 호출에 쓴 프로필이다. 기본 프로필이 없으면 요청한 프로필(형식이 맞을 때만)이고, 있으면 기본 프로필이다.
+//     기본 프로필이 있을 때 요청의 mask 는 쓰지 않으므로 기록하지 않고, 프로필을 정하기 전에 끝난 호출(인증 거부, 다른 프로필 거절)에는
+//     mask_profile 이 없다. 기본 프로필로 가린 호출에는 mask_default: true 를 더한다 - 설정은 바뀌고 기록은 오래 남으므로,
+//     그 호출을 서버가 정한 프로필로 가렸는지(호출자가 끄거나 고를 수 없었는지)를 그때의 배포 설정을 찾지 않고 줄 하나로 알 수 있게 한다.
+//     기본 프로필이 없는 배포의 줄은 지금과 같다.
+//     본문 · 가린 값 · 탐지된 값 · 키는 어디에도 기록하지 않는다.
 //   - 마스킹 호출은 HTTP(S)_PROXY(egress 프록시)를 타지 않고 바로 붙는다. 주소는 클러스터 안 서비스 주소나 내부 도메인일 수 있다.
 //     리다이렉트는 따라가지 않는다.
 
@@ -50,6 +64,7 @@ var (
 	maskURL     string // 마스킹 서비스의 기준 주소(끝의 / 없음). 비어 있으면 마스킹이 꺼져 있다
 	maskTimeout = 6 * time.Second
 	maskToken   string // 마스킹 서비스에 보낼 호출자 키. 비어 있으면 Authorization 헤더를 보내지 않는다. 어디에도 기록하지 않는다
+	maskDefault string // 모든 호출에 쓰는 프로필(PROXYSCOTCH_MASK_DEFAULT). 비어 있으면 mask 를 요청한 호출만 가린다
 	maskClient  = &http.Client{
 		Transport: maskTransport(),
 		// 3xx 도 200 이 아니므로 실패다. 따라가면 본문을 다른 곳에 다시 보낼 수 있다.
@@ -90,6 +105,23 @@ func parseMaskEnv(rawURL, rawTimeout string) (string, time.Duration, error) {
 	return strings.TrimRight(rawURL, "/"), timeout, nil
 }
 
+// parseMaskDefault 는 PROXYSCOTCH_MASK_DEFAULT 를 확인한다. set 은 환경 변수가 있는지다(빈 값도 있는 것이다).
+// 빈 값, 형식이 틀린 이름, 마스킹 서비스 주소 없이 기본 프로필만 있는 설정은 오류다 - 모든 호출을 가리려는 배포가
+// 조용히 가리지 않는 채로, 또는 모든 호출이 실패하는 채로 뜨지 않게 한다. 비어 있는 값을 꺼짐으로 읽지 않는 것은 차트가 값을 빠뜨려
+// 빈 문자열을 넣은 경우를 잡으려는 것이다. 끄려면 환경 변수를 지운다.
+func parseMaskDefault(raw string, set bool, baseURL string) (string, error) {
+	if !set {
+		return "", nil
+	}
+	if !maskProfileName.MatchString(raw) {
+		return "", fmt.Errorf("PROXYSCOTCH_MASK_DEFAULT must be a masking profile name of 1-32 characters of a-z, 0-9, _ and -, got %q (unset it to mask only calls that ask for it)", raw)
+	}
+	if baseURL == "" {
+		return "", fmt.Errorf("PROXYSCOTCH_MASK_DEFAULT is %q but PROXYSCOTCH_MASK_URL is empty; set PROXYSCOTCH_MASK_URL to the masking service", raw)
+	}
+	return raw, nil
+}
+
 // readMaskToken 은 PROXYSCOTCH_MASK_TOKEN_FILE 의 키를 읽는다. 앞뒤 공백과 줄바꿈은 뗀다. 오류 문구에 파일 내용은 싣지 않는다.
 func readMaskToken(path string) (string, error) {
 	b, err := os.ReadFile(path)
@@ -104,9 +136,14 @@ func readMaskToken(path string) (string, error) {
 }
 
 // initMaskFromEnv 는 PROXYSCOTCH_MASK_URL 이 있을 때만 마스킹을 켠다. 값이 잘못됐거나, PROXYSCOTCH_MASK_TOKEN_FILE 을 설정했는데
-// 읽을 수 없거나 비었으면 기동을 멈춘다(조용히 꺼진 채로, 또는 키 없이 뜨지 않게).
+// 읽을 수 없거나 비었거나, PROXYSCOTCH_MASK_DEFAULT 가 잘못됐으면 기동을 멈춘다(조용히 꺼진 채로, 또는 키 없이 뜨지 않게).
 func initMaskFromEnv() {
 	u, timeout, err := parseMaskEnv(os.Getenv("PROXYSCOTCH_MASK_URL"), os.Getenv("PROXYSCOTCH_MASK_TIMEOUT"))
+	if err != nil {
+		ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
+	}
+	rawDefault, defaultSet := os.LookupEnv("PROXYSCOTCH_MASK_DEFAULT")
+	profile, err := parseMaskDefault(rawDefault, defaultSet, u)
 	if err != nil {
 		ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
 	}
@@ -116,22 +153,52 @@ func initMaskFromEnv() {
 			ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
 		}
 	}
-	maskURL, maskTimeout, maskToken = u, timeout, token
+	maskURL, maskTimeout, maskToken, maskDefault = u, timeout, token, profile
 	if maskURL != "" {
 		key := "no key (PROXYSCOTCH_MASK_TOKEN_FILE is not set)"
 		if maskToken != "" {
 			key = "key from PROXYSCOTCH_MASK_TOKEN_FILE"
 		}
-		InfoLogger.Printf("Response masking enabled for calls that ask for it: %s, timeout %s, %s", logURL(maskURL), maskTimeout, key)
+		which := "for calls that ask for it"
+		if maskDefault != "" {
+			which = fmt.Sprintf("for every proxied call with profile %q (PROXYSCOTCH_MASK_DEFAULT; other profiles are rejected)", maskDefault)
+		}
+		InfoLogger.Printf("Response masking enabled %s: %s, timeout %s, %s", which, logURL(maskURL), maskTimeout, key)
 	}
 }
 
-// maskAuditProfile 은 Audit 줄에 남길 프로필 이름이다. 형식이 맞지 않는 값은 클라이언트가 보낸 임의의 문자열이라 남기지 않는다.
+// maskAuditProfile 은 요청을 풀자마자 Audit 줄에 남길, 요청한 프로필 이름이다. 형식이 맞지 않는 값은 클라이언트가 보낸 임의의
+// 문자열이라 남기지 않는다. 기본 프로필이 있으면 요청한 이름은 쓰지 않으므로 남기지 않는다 - 쓴 프로필은 maskProfileFor 가 남긴다.
 func maskAuditProfile(profile string) string {
-	if maskProfileName.MatchString(profile) {
+	if maskDefault == "" && maskProfileName.MatchString(profile) {
 		return profile
 	}
 	return ""
+}
+
+// maskProfileFor 는 이 호출의 응답 본문을 가릴 프로필을 정한다. 빈 문자열이면 가리지 않는다. 인증 다음, 대상 API 를 부르기 전에 부른다.
+// 받을 수 없는 요청이면 Audit result 와 호출자에게 돌려줄 오류 문구를 돌려준다(그때 프로필은 비어 있다).
+//   - 기본 프로필이 있으면 mask 가 없거나, 비었거나, 기본 프로필과 같을 때 기본 프로필이다. 다른 이름은 거절한다.
+//   - 없으면 mask 를 그대로 쓴다(r9 와 같다).
+func maskProfileFor(a *auditRecord, requested string) (profile, result, message string) {
+	if maskDefault == "" {
+		if requested == "" {
+			return "", "", ""
+		}
+		if message := checkMaskRequest(requested); message != "" {
+			return "", "mask_error", message
+		}
+		return requested, "", ""
+	}
+	if requested != "" && requested != maskDefault {
+		return "", "denied_mask_profile", fmt.Sprintf("Mask profile is set by this proxy: every response is masked with %q. Omit mask or set it to %q.", maskDefault, maskDefault)
+	}
+	// 시작할 때 확인했지만, 가릴 수 없는 설정이면 원문을 내보내지 않도록 여기서도 막는다
+	if message := checkMaskRequest(maskDefault); message != "" {
+		return "", "mask_error", message
+	}
+	a.maskProfile, a.maskDefault = maskDefault, true
+	return maskDefault, "", ""
 }
 
 // checkMaskRequest 는 mask 를 요청한 호출을 대상 API 를 부르기 전에 확인한다. 가릴 수 없으면 오류 문구를, 아니면 빈 문자열을 돌려준다.

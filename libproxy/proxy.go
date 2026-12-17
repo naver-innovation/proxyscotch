@@ -67,7 +67,7 @@ type Request struct {
 	Headers map[string]string
 	Data    string
 	Params  map[string]string
-	Mask    string // [wasl] 응답 본문을 가릴 마스킹 프로필. 비어 있으면 가리지 않는다 (mask.go)
+	Mask    string // [wasl] 응답 본문을 가릴 마스킹 프로필. 비어 있으면 가리지 않는다. PROXYSCOTCH_MASK_DEFAULT 가 있으면 비었거나 그 값이어야 한다 (mask.go)
 }
 
 type Response struct {
@@ -563,18 +563,18 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	// [wasl] 가려 달라고 했는데 가릴 수 없으면(형식이 틀린 프로필, 마스킹이 꺼져 있음) 대상 API 를 부르기 전에 끝낸다 (mask.go)
-	if requestData.Mask != "" {
-		if message := checkMaskRequest(requestData.Mask); message != "" {
-			atomic.AddUint64(&totalErrors, 1)
-			ErrorLogger.Printf("Rejected mask request from %s: %s", clientIP, message)
-			audit.result = "mask_error"
-			_, err := fmt.Fprintln(response, proxyErrorBody(message))
-			if err != nil {
-				ErrorLogger.Printf("Failed to write error response: %v", err)
-			}
-			return
+	// [wasl] 응답 본문을 가릴 프로필을 정한다(기본 프로필이 있으면 모든 호출). 받을 수 없는 mask(기본 프로필과 다른 이름,
+	// 형식이 틀린 이름, 마스킹이 꺼져 있음)면 대상 API 를 부르기 전에 끝낸다 (mask.go)
+	maskProfile, maskRejected, message := maskProfileFor(audit, requestData.Mask)
+	if message != "" {
+		atomic.AddUint64(&totalErrors, 1)
+		ErrorLogger.Printf("Rejected mask request from %s: %s", clientIP, message)
+		audit.result = maskRejected
+		_, err := fmt.Fprintln(response, proxyErrorBody(message))
+		if err != nil {
+			ErrorLogger.Printf("Failed to write error response: %v", err)
 		}
+		return
 	}
 
 	// Validate URL is not empty
@@ -775,9 +775,9 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	responseData.Headers = headerToArray(proxyResponse.Header)
 	audit.result, audit.bytes = "ok", len(responseBytes)
 
-	// [wasl] mask 를 요청한 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)
-	if requestData.Mask != "" {
-		masked, maskErr := maskResponse(request.Context(), audit, requestData.Mask, proxyResponse.Header, responseBytes, responseData.Headers)
+	// [wasl] 가리는 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)
+	if maskProfile != "" {
+		masked, maskErr := maskResponse(request.Context(), audit, maskProfile, proxyResponse.Header, responseBytes, responseData.Headers)
 		if maskErr != nil {
 			atomic.AddUint64(&totalErrors, 1)
 			ErrorLogger.Printf("Failed to mask response from %s: %v", logURL(proxyRequest.URL.String()), maskErr)
