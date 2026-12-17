@@ -21,6 +21,21 @@ import (
 	"time"
 )
 
+// maskRangeCSV 는 Range 시험에 쓰는 지어낸 CSV 다.
+const maskRangeCSV = "id,name,email\n7,Fictional Kim," + maskMarker + "\n8,Fictional Lee,other@example.com\n"
+
+// writeRawStatus 는 연결을 넘겨받아 상태 줄을 직접 쓴다. net/http 서버는 표준 사유 문구만 쓰므로, 대상이 사유 문구에 값을 싣는 경우를
+// 만들려면 이렇게 한다.
+func writeRawStatus(w http.ResponseWriter, status string, contentType, body string) {
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	fmt.Fprintf(buf, "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", status, contentType, len(body), body)
+	_ = buf.Flush()
+}
+
 var (
 	maskR9Timestamp = regexp.MustCompile(`"(timestamp|time)":"[^"]*"`)
 	maskR9Latency   = regexp.MustCompile(`"latency_ms":[0-9]+`)
@@ -66,6 +81,11 @@ func maskR9Transcript(t *testing.T) string {
 			_, _ = io.WriteString(w, "\x89PNG fictional "+maskMarker)
 		case "/empty":
 			w.WriteHeader(http.StatusNoContent)
+		case "/range.csv": // Range 를 받는 대상(206 으로 일부만 준다)
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(maskRangeCSV))
+		case "/reason": // 사유 문구에 값을 싣는 대상
+			writeRawStatus(w, "200 Fictional "+maskMarker, "application/json", maskJSONBody)
 		}
 	}))
 	defer target.Close()
@@ -94,6 +114,10 @@ func maskR9Transcript(t *testing.T) string {
 		{"/cli", `{"method":"GET",` + u("/json") + `,"mask":"extended","accessToken":"` + testPATGood + `"}`},
 		{"/cli", `{"method":"GET",` + u("/json") + `,"accessToken":"` + testPATGood + `"}`},
 		{"/cli", `{"method":"GET",` + u("/json") + `,"mask":"log","accessToken":"` + testPATUnknown + `"}`},
+		// 가리지 않는 호출은 Range 를 그대로 보내고 206 조각을, 사유 문구도 대상이 보낸 그대로 돌려준다
+		{"/", `{"method":"GET",` + u("/range.csv") + `,"headers":{"range":"bytes=0-3","If-Range":"\"fictional-etag\""}}`},
+		{"/cli", `{"method":"GET",` + u("/range.csv") + `,"headers":{"Range":"bytes=4-7"},"accessToken":"` + testPATGood + `"}`},
+		{"/", `{"method":"GET",` + u("/reason") + `}`},
 	}
 	off := []call{
 		{"/", `{"method":"GET",` + u("/json") + `,"mask":"log"}`},

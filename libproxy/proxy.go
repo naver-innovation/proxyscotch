@@ -642,6 +642,10 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	for k, v := range requestData.Headers {
 		proxyRequest.Header.Set(k, v)
 	}
+	// [wasl] 가리는 호출은 본문을 나눠 받지 못하게 한다 (mask.go)
+	if maskProfile != "" {
+		stripRangeHeaders(proxyRequest.Header)
+	}
 
 	proxyRequest.Header.Set("X-Forwarded-For", request.RemoteAddr)
 	proxyRequest.Header.Set("Via", "Proxyscotch/1.1")
@@ -777,7 +781,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 
 	// [wasl] 가리는 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)
 	if maskProfile != "" {
-		masked, maskErr := maskResponse(request.Context(), audit, maskProfile, proxyResponse.Header, responseBytes, responseData.Headers)
+		masked, maskErr := maskResponse(request.Context(), audit, maskProfile, proxyResponse.StatusCode, proxyResponse.Header, responseBytes, responseData.Headers)
 		if maskErr != nil {
 			atomic.AddUint64(&totalErrors, 1)
 			ErrorLogger.Printf("Failed to mask response from %s: %v", logURL(proxyRequest.URL.String()), maskErr)
@@ -789,6 +793,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 			return
 		}
 		responseBytes = masked
+		// 대상이 보낸 사유 문구에는 값이 실려 나갈 수 있어 표준 문구로 바꾼다
+		responseData.StatusText = http.StatusText(proxyResponse.StatusCode)
 	}
 
 	if requestData.WantsBinary {

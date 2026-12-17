@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -435,6 +436,19 @@ func TestMaskFailuresNeverReturnTheBody(t *testing.T) {
 		{name: "profile header missing", contentType: "application/json", mask: "log",
 			reply:   func(w http.ResponseWriter, r *http.Request, body []byte) { _, _ = w.Write(body) },
 			message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		// X-PII-Profile 은 정확히 한 번이어야 한다. 첫 값만 보면 맞는 값 뒤에 다른 값이 와도 통과해 버린다
+		{name: "profile header twice, the right one first", contentType: "application/json", mask: "log",
+			reply: func(w http.ResponseWriter, r *http.Request, body []byte) {
+				w.Header()["X-Pii-Profile"] = []string{"log", "none"}
+				w.Header().Set("X-PII-Masked-Total", "0")
+				_, _ = w.Write(body)
+			}, message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "profile header twice, both right", contentType: "application/json", mask: "log",
+			reply: func(w http.ResponseWriter, r *http.Request, body []byte) {
+				w.Header()["X-Pii-Profile"] = []string{"log", "log"}
+				w.Header().Set("X-PII-Masked-Total", "0")
+				_, _ = w.Write(body)
+			}, message: "(Proxy Error) Masking failed.", targetCalls: 1},
 		{name: "redirect is not followed", contentType: "application/json", mask: "log",
 			reply: func(w http.ResponseWriter, r *http.Request, body []byte) {
 				http.Redirect(w, r, redirectTo.URL+"/elsewhere", http.StatusTemporaryRedirect)
@@ -825,5 +839,160 @@ func TestMaskTokenFileRefusesStart(t *testing.T) {
 				t.Errorf("startup output leaks the key: %s", out)
 			}
 		})
+	}
+}
+
+// withMaskMode 는 가리는 호출 하나를 준비하고 요청에 넣을 mask 를 돌려준다. viaDefault 면 기본 프로필 log 로 두고 mask 를 비운다.
+func withMaskMode(t *testing.T, base string, viaDefault bool) string {
+	t.Helper()
+	if viaDefault {
+		withMaskDefault(t, base, "log")
+		return ""
+	}
+	withMask(t, base)
+	return "log"
+}
+
+func maskModeName(viaDefault bool) string {
+	if viaDefault {
+		return "PROXYSCOTCH_MASK_DEFAULT"
+	}
+	return "requested mask"
+}
+
+// 가리는 호출은 Range · If-Range 를 대상에 보내지 않는다. 본문을 4바이트씩 나눠 달라고 해도 매번 가린 본문 전체가 오고,
+// 이어 붙여도 원문 값이 나오지 않는다. 기본 프로필과 요청한 mask, 웹 경로와 /cli 를 모두 본다.
+func TestMaskRangeCannotSplitTheBody(t *testing.T) {
+	var mu sync.Mutex
+	var rangeSeen []string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		for _, k := range []string{"Range", "If-Range"} { // 제품 코드의 목록을 쓰지 않는다 - 목록이 빠지면 시험도 같이 빠진다
+			if v := r.Header.Values(k); len(v) > 0 {
+				rangeSeen = append(rangeSeen, k+": "+strings.Join(v, ","))
+			}
+		}
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/export.csv":
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(maskRangeCSV))
+		case "/user.json":
+			w.Header().Set("Content-Type", "application/json")
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(maskJSONBody))
+		}
+	}))
+	t.Cleanup(target.Close)
+	withGoodPAT(t)
+	keys := []string{"Range", "range", "RANGE"} // 요청 JSON 의 헤더 이름은 호출자가 마음대로 쓴다
+	for _, viaDefault := range []bool{false, true} {
+		for _, path := range []string{"/", "/cli"} {
+			for _, c := range []struct{ file, full string }{{"/export.csv", maskRangeCSV}, {"/user.json", maskJSONBody}} {
+				name := fmt.Sprintf("%s %s %s", maskModeName(viaDefault), path, c.file)
+				m := newFakeMasker(t, maskLikeService)
+				mask := withMaskMode(t, m.URL, viaDefault)
+				want := strings.ReplaceAll(c.full, maskMarker, maskReplacement)
+				var joined strings.Builder
+				calls := 0
+				for off := 0; off < len(c.full); off += 4 {
+					hdr := map[string]string{keys[calls%len(keys)]: fmt.Sprintf("bytes=%d-%d", off, off+3), "if-range": `"fictional-etag"`}
+					calls++
+					r := maskCall(t, Request{Method: "GET", Url: target.URL + c.file, Mask: mask, AccessToken: testPATGood, Headers: hdr}, path)
+					resp := r.response(t)
+					if resp.Status != http.StatusOK || resp.Data != want || resp.Headers["content-range"] != "" {
+						t.Fatalf("%s: range %d-%d: status %d, data %q, headers %v; want the whole masked body", name, off, off+3, resp.Status, resp.Data, resp.Headers)
+					}
+					joined.WriteString(resp.Data)
+					r.assertNoTargetBody(t, c.full)
+				}
+				if strings.Contains(joined.String(), maskMarker) {
+					t.Errorf("%s: %d range responses put together contain the unmasked value", name, calls)
+				}
+				if m.count() != calls {
+					t.Errorf("%s: masking service called %d times for %d calls", name, m.count(), calls)
+				}
+			}
+		}
+	}
+	if len(rangeSeen) != 0 {
+		t.Errorf("target received range headers %d times on masked calls, first %s", len(rangeSeen), rangeSeen[0])
+	}
+}
+
+// 대상이 Range 없이도 일부만 보내면(206 또는 Content-Range) 가리는 호출은 마스킹 서비스를 부르지 않고 닫힌 실패로 끝난다.
+func TestMaskPartialResponseFails(t *testing.T) {
+	withGoodPAT(t)
+	for _, c := range []struct {
+		name   string
+		status int
+		hdr    http.Header
+	}{
+		{"206", http.StatusPartialContent, http.Header{"Content-Type": {"application/json"}}},
+		{"206 with Content-Range", http.StatusPartialContent, http.Header{"Content-Type": {"text/csv"}, "Content-Range": {"bytes 0-3/86"}}},
+		{"200 with Content-Range", http.StatusOK, http.Header{"Content-Type": {"application/json"}, "Content-Range": {"bytes 0-67/68"}}},
+	} {
+		target := newFakeMaskTarget(t, c.status, c.hdr, maskJSONBody)
+		for _, viaDefault := range []bool{false, true} {
+			for _, path := range []string{"/", "/cli"} {
+				for _, binary := range []bool{false, true} {
+					name := fmt.Sprintf("%s %s %s wantsBinary=%v", c.name, maskModeName(viaDefault), path, binary)
+					m := newFakeMasker(t, maskLikeService)
+					mask := withMaskMode(t, m.URL, viaDefault)
+					r := maskCall(t, Request{Method: "GET", Url: target.URL + "/x", Mask: mask, AccessToken: testPATGood, WantsBinary: binary}, path)
+					if got := r.errorMessage(t); got != "(Proxy Error) Masking failed: partial_content" {
+						t.Errorf("%s: message = %q", name, got)
+					}
+					if m.count() != 0 {
+						t.Errorf("%s: masking service called for a partial body", name)
+					}
+					r.assertNoTargetBody(t, maskJSONBody)
+					a, _ := r.auditFields(t)
+					if a["result"] != "mask_error" || a["status"] != float64(c.status) || a["mask_profile"] != "log" || a["masked_total"] != nil {
+						t.Errorf("%s: audit line %s", name, r.audit)
+					}
+				}
+			}
+		}
+	}
+}
+
+// 가리는 호출의 statusText 는 대상이 보낸 사유 문구가 아니라 상태 코드의 표준 문구다(모르는 코드면 빈 문자열).
+// 가리지 않는 호출은 r9 대로 대상의 문구를 그대로 준다(TestMaskDefaultUnsetMatchesR9 에도 있다).
+func TestMaskStatusTextIsStandard(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			writeRawStatus(w, "200 Fictional "+maskMarker, "application/json", maskJSONBody)
+		case "/missing":
+			writeRawStatus(w, "404 Fictional "+maskMarker, "application/json", maskJSONBody)
+		case "/custom":
+			writeRawStatus(w, "299 Fictional "+maskMarker, "application/json", maskJSONBody)
+		}
+	}))
+	t.Cleanup(target.Close)
+	withGoodPAT(t)
+	want := strings.ReplaceAll(maskJSONBody, maskMarker, maskReplacement)
+	for _, viaDefault := range []bool{false, true} {
+		for _, path := range []string{"/", "/cli"} {
+			for _, c := range []struct {
+				file, statusText string
+				status           int
+			}{{"/ok", "OK", 200}, {"/missing", "Not Found", 404}, {"/custom", "", 299}} {
+				name := fmt.Sprintf("%s %s %s", maskModeName(viaDefault), path, c.file)
+				m := newFakeMasker(t, maskLikeService)
+				mask := withMaskMode(t, m.URL, viaDefault)
+				r := maskCall(t, Request{Method: "GET", Url: target.URL + c.file, Mask: mask, AccessToken: testPATGood}, path)
+				resp := r.response(t)
+				if resp.Status != c.status || resp.StatusText != c.statusText || resp.Data != want {
+					t.Errorf("%s: status %d statusText %q data %q, want %d %q", name, resp.Status, resp.StatusText, resp.Data, c.status, c.statusText)
+				}
+				r.assertNoTargetBody(t, maskJSONBody)
+			}
+		}
+	}
+	// 가리지 않는 호출(기본 프로필 없음, mask 없음)은 지금처럼 대상의 문구를 그대로 준다
+	withMask(t, "")
+	if resp := maskCall(t, Request{Method: "GET", Url: target.URL + "/ok"}, "/").response(t); resp.StatusText != "Fictional "+maskMarker {
+		t.Errorf("unmasked statusText = %q, want the target's reason phrase", resp.StatusText)
 	}
 }

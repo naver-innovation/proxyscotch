@@ -21,20 +21,27 @@ package libproxy
 //     싣고 대상 API 로는 보내지 않으며, 로그와 오류 문구에 남기지 않는다. 파일이 바뀌어도 다시 읽지 않으므로 키를 바꾸면 다시 띄운다.
 //     설정하지 않으면 헤더를 보내지 않는다 - 인증을 요구하는 마스킹 서비스는 401 을 주므로 결과는 실패이고 원문은 나가지 않는다.
 //   - 프로필 이름은 [a-z0-9_-]{1,32} 만 받는다. 기본 프로필이 없을 때 요청의 mask 가 이 꼴이 아니면 대상 API 를 부르기 전에 오류로 끝낸다.
+//   - 가리는 호출은 대상에 보내기 전에 요청 헤더 Range 와 If-Range 를 지운다. 본문을 몇 바이트씩 나눠 받으면 마스킹 서비스가 조각마다
+//     따로 가려서 아무것도 찾지 못하고, 조각을 이어 붙이면 원문이 다시 나오기 때문이다. 그래도 대상이 206 을 주거나 Content-Range 를
+//     보내면(일부만 온 본문) 마스킹 서비스를 부르지 않고 실패로 끝낸다: "(Proxy Error) Masking failed: partial_content".
 //   - 대상 응답 본문을 다 읽은 직후, banned-outputs 치환과 base64 변환(wantsBinary)보다 앞에서 POST <주소>/v1/mask?profile=<프로필> 로
 //     본문을 넘긴다. 대상의 상태 코드와 관계없이 부른다(오류 응답에도 개인정보가 있을 수 있다). 본문이 비었으면 부르지 않고 0건으로 친다.
 //     대상 응답의 Content-Type 과 Content-Encoding(값 전부)을 그대로 넘긴다. 처리 방식은 마스킹 서비스가 정하고, JSON · 글이 아닌
 //     본문(이진 응답)과 압축된 채로 온 본문은 마스킹 서비스가 415 로 거절하므로 오류다. 호출자가 Accept-Encoding 을 직접 보내지 않으면
 //     Go 클라이언트가 gzip 을 풀어 주므로, 압축된 채로 오는 것은 호출자가 Accept-Encoding 을 정한 경우다.
 //     기본 프로필이 있으면 이진 응답(파일 내려받기 등)도 모두 이 실패가 된다 - 가리지 못한 본문은 내보내지 않는다.
-//   - 상태 200 이고 X-PII-Profile 이 이 호출의 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과, 200 이 아닌 상태,
-//     프로필 불일치, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고 대상 본문은 어떤 부분도 내보내지 않는다. 문구에는 실패했다는 것과
-//     마스킹 서비스의 오류 코드만 싣는다: "(Proxy Error) Masking failed: <코드>", 코드가 없으면 "(Proxy Error) Masking failed.".
+//   - 상태 200 이고 X-PII-Profile 이 정확히 한 번 와서 이 호출의 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과,
+//     200 이 아닌 상태, 프로필 불일치, X-PII-Profile 이 없거나 두 번 이상 옴, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고
+//     대상 본문은 어떤 부분도 내보내지 않는다. 문구에는 실패했다는 것과 마스킹 서비스의 오류 코드만 싣는다:
+//     "(Proxy Error) Masking failed: <코드>", 코드가 없으면 "(Proxy Error) Masking failed.".
 //     401 은 키 문제임을 알 수 있게 상태를 붙인다: "(Proxy Error) Masking failed: <코드, 없으면 unauthorized> (401)".
 //   - 돌려주는 headers: 대상이 보낸 X-PII-* 는 지우고(호출자가 이 헤더를 믿을 수 있게) 마스킹 응답의 X-PII-Profile · X-PII-Masked-Total ·
 //     X-PII-Masked · X-PII-Passthrough 를 넣는다(다른 헤더처럼 이름은 소문자). 본문이 비어 부르지 않았으면 X-PII-Profile 과
 //     X-PII-Masked-Total: 0 을 넣는다. Content-Length 는 가린 본문의 길이로 고친다(본문이 비어 바뀌지 않았으면 그대로 둔다 -
 //     HEAD 의 Content-Length 는 GET 본문의 길이다). 그 밖의 헤더는 그대로다 - 응답 헤더 값은 가리지 않는다.
+//   - 가리는 호출의 statusText 는 대상이 보낸 사유 문구 대신 http.StatusText(상태 코드)로 둔다(모르는 코드면 빈 문자열).
+//     사유 문구는 대상이 마음대로 쓰는 글이라 값이 실려 나갈 수 있다. upstream 오류 문구(대상에 닿지 못했거나 HTTP 가 아닌 응답)는
+//     지금처럼 Go 오류를 그대로 싣고 가리지 않는다.
 //   - Audit 줄에 mask_profile 과 masked_total(가린 건수, 가렸을 때만)을 더한다. 실패는 result=mask_error 이고 SIEM 줄에서는 error 다.
 //     mask_profile 은 이 호출에 쓴 프로필이다. 기본 프로필이 없으면 요청한 프로필(형식이 맞을 때만)이고, 있으면 기본 프로필이다.
 //     기본 프로필이 있을 때 요청의 mask 는 쓰지 않으므로 기록하지 않고, 프로필을 정하기 전에 끝난 호출(인증 거부, 다른 프로필 거절)에는
@@ -244,9 +251,23 @@ func (e *maskError) message() string {
 	return "Masking failed."
 }
 
+// maskRangeHeaders 는 가리는 호출에서 대상에 보내지 않는 요청 헤더다. 일부만 받은 본문은 가릴 수 없다.
+var maskRangeHeaders = []string{"Range", "If-Range"}
+
+// stripRangeHeaders 는 가리는 호출의 대상 요청에서 Range 와 If-Range 를 지운다. Header.Set 이 이름을 정규화하므로 대소문자 변형도 지워진다.
+func stripRangeHeaders(h http.Header) {
+	for _, k := range maskRangeHeaders {
+		h.Del(k)
+	}
+}
+
 // maskResponse 는 대상 응답 본문을 마스킹 서비스가 가린 본문으로 바꾸고, 돌려줄 headers(headerToArray 결과)를 고친다.
 // 오류를 돌려주면 원문은 어디에도 내보내지 말고 오류의 message() 로 답한다.
-func maskResponse(ctx context.Context, a *auditRecord, profile string, upstream http.Header, body []byte, headers map[string]string) ([]byte, *maskError) {
+// 대상이 일부만 보냈으면(206 또는 Content-Range) 마스킹 서비스를 부르지 않고 실패다 - 조각마다 따로 가리면 값을 찾지 못한다.
+func maskResponse(ctx context.Context, a *auditRecord, profile string, status int, upstream http.Header, body []byte, headers map[string]string) ([]byte, *maskError) {
+	if status == http.StatusPartialContent || len(upstream.Values("Content-Range")) > 0 {
+		return nil, &maskError{code: "partial_content", reason: "target sent a partial response (206 or Content-Range)"}
+	}
 	masked, pii, err := callMaskService(ctx, profile, upstream, body)
 	if err != nil {
 		return nil, err
@@ -317,8 +338,9 @@ func callMaskService(ctx context.Context, profile string, upstream http.Header, 
 		}
 		return nil, nil, &maskError{code: maskServiceErrorCode(out), status: resp.StatusCode, reason: reason}
 	}
-	if resp.Header.Get("X-PII-Profile") != profile {
-		return nil, nil, &maskError{reason: "masking service answered with a profile other than the requested one"}
+	// 정확히 한 번 와서 같을 때만 믿는다. 두 번 오면 Get 은 첫 값만 보므로, 다른 값이 함께 와도 통과해 버린다.
+	if got := resp.Header.Values("X-PII-Profile"); len(got) != 1 || got[0] != profile {
+		return nil, nil, &maskError{reason: "masking service did not answer with exactly one X-PII-Profile equal to the requested profile"}
 	}
 	pii := map[string]string{}
 	for _, k := range maskResponseHeaders {

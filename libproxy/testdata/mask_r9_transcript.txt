@@ -96,6 +96,27 @@ target: (not called)
 masker: (not called)
 audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"anonymous","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":0,"latency_ms":0,"bytes":0,"result":"denied_pat","mask_profile":"log"}
 siem: {"siem_audit":"v1","time":"T","user":"anonymous","action":"api.get","target":"127.0.0.1","result":"denied","src":""}
+== masking on 15 /
+request: {"method":"GET","url":"http://TARGET/range.csv","headers":{"range":"bytes=0-3","If-Range":"\"fictional-etag\""}}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"id,name,email\n7,Fictional Kim,zq7marker@example.com\n8,Fictional Lee,other@example.com\n","statusText":"OK","headers":{"accept-ranges":"bytes","content-length":"86","content-type":"text/csv; charset=utf-8"}}
+target: GET /range.csv If-Range=["\"fictional-etag\""] Range=["bytes=0-3"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/range.csv","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":86,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 16 /cli
+request: {"method":"GET","url":"http://TARGET/range.csv","headers":{"Range":"bytes=4-7"},"accessToken":"pat-11111111-2222-4333-8444-555555555555"}
+response: 200 {"success":true,"isBinary":false,"status":206,"data":"ame,","statusText":"Partial Content","headers":{"accept-ranges":"bytes","content-length":"4","content-range":"bytes 4-7/86","content-type":"text/csv; charset=utf-8"}}
+target: GET /range.csv Range=["bytes=4-7"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","user_id":"pat:clpat1","method":"GET","url":"http://TARGET/range.csv","host":"127.0.0.1","status":206,"latency_ms":0,"bytes":4,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 17 /
+request: {"method":"GET","url":"http://TARGET/reason"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}","statusText":"Fictional zq7marker@example.com","headers":{"content-length":"68","content-type":"application/json"}}
+target: GET /reason Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/reason","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
 == masking off 1 /
 request: {"method":"GET","url":"http://TARGET/json","mask":"log"}
 response: 200 {"success":false,"data":{"message":"(Proxy Error) Masking is not enabled on this proxy."}}
