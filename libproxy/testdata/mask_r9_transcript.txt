@@ -1,0 +1,133 @@
+== masking on 1 /
+request: {"method":"GET","url":"http://TARGET/json"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"68","content-type":"application/json","x-pii-masked-total":"5","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 2 /
+request: {"method":"GET","url":"http://TARGET/json","mask":""}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"68","content-type":"application/json","x-pii-masked-total":"5","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 3 /
+request: {"method":"GET","url":"http://TARGET/json","mask":"log"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"[EMAIL]\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"54","content-type":"application/json","x-pii-masked":"email=1","x-pii-masked-total":"1","x-pii-profile":"log","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: POST /v1/mask profile="log" content-type="application/json" content-encoding=[] authorization=[] body="{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}"
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok","mask_profile":"log","masked_total":1}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 4 /
+request: {"method":"GET","url":"http://TARGET/text","mask":"log","wantsBinary":true}
+response: 200 {"success":true,"isBinary":true,"status":404,"data":"Q29udGFjdCBbRU1BSUxdIGZvciB0aGUgZmljdGlvbmFsIG9yZGVyIDEwMDEu","statusText":"Not Found","headers":{"content-length":"45","content-type":"text/plain; charset=utf-8","x-pii-masked":"email=1","x-pii-masked-total":"1","x-pii-profile":"log"}}
+target: GET /text Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: POST /v1/mask profile="log" content-type="text/plain; charset=utf-8" content-encoding=[] authorization=[] body="Contact zq7marker@example.com for the fictional order 1001."
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/text","host":"127.0.0.1","status":404,"latency_ms":0,"bytes":59,"result":"ok","mask_profile":"log","masked_total":1}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"error","src":""}
+== masking on 5 /
+request: {"method":"POST","url":"http://TARGET/json?a=1","mask":"log","headers":{"Content-Type":"application/json","X-Caller":"fictional"},"params":{"b":"2"},"auth":{"username":"fictional-user","password":"fictional-pass"},"data":"{\"q\":\"zq7marker@example.com\"}"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"[EMAIL]\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"54","content-type":"application/json","x-pii-masked":"email=1","x-pii-masked-total":"1","x-pii-profile":"log","x-request-id":"fixed-1"}}
+target: POST /json?a=1&b=2 Accept-Encoding=["gzip"] Authorization=["Basic ZmljdGlvbmFsLXVzZXI6ZmljdGlvbmFsLXBhc3M="] Content-Length=["29"] Content-Type=["application/json"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Caller=["fictional"] X-Forwarded-For=["192.0.2.1:1234"] body="{\"q\":\"zq7marker@example.com\"}"
+masker: POST /v1/mask profile="log" content-type="application/json" content-encoding=[] authorization=[] body="{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}"
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"POST","url":"http://TARGET/json?a=1\u0026b=2","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok","mask_profile":"log","masked_total":1}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.post","target":"127.0.0.1","result":"success","src":""}
+== masking on 6 /
+request: {"method":"GET","url":"http://TARGET/png","wantsBinary":true}
+response: 200 {"success":true,"isBinary":true,"status":200,"data":"iVBORyBmaWN0aW9uYWwgenE3bWFya2VyQGV4YW1wbGUuY29t","statusText":"OK","headers":{"content-length":"36","content-type":"image/png"}}
+target: GET /png Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/png","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":36,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 7 /
+request: {"method":"GET","url":"http://TARGET/png","mask":"log","wantsBinary":true}
+response: 200 {"success":false,"data":{"message":"(Proxy Error) Masking failed: unsupported_media_type"}}
+target: GET /png Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: POST /v1/mask profile="log" content-type="image/png" content-encoding=[] authorization=[] body="\x89PNG fictional zq7marker@example.com"
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/png","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":36,"result":"mask_error","mask_profile":"log"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"error","src":""}
+== masking on 8 /
+request: {"method":"GET","url":"http://TARGET/empty","mask":"log"}
+response: 200 {"success":true,"isBinary":false,"status":204,"data":"","statusText":"No Content","headers":{"x-pii-masked-total":"0","x-pii-profile":"log"}}
+target: GET /empty Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/empty","host":"127.0.0.1","status":204,"latency_ms":0,"bytes":0,"result":"ok","mask_profile":"log","masked_total":0}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 9 /
+request: {"method":"HEAD","url":"http://TARGET/json","mask":"log"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"","statusText":"OK","headers":{"content-length":"68","content-type":"application/json","x-pii-masked-total":"0","x-pii-profile":"log","x-request-id":"fixed-1"}}
+target: HEAD /json User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"HEAD","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":0,"result":"ok","mask_profile":"log","masked_total":0}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.head","target":"127.0.0.1","result":"success","src":""}
+== masking on 10 /
+request: {"method":"GET","url":"http://TARGET/json","mask":"LOG"}
+response: 200 {"success":false,"data":{"message":"(Proxy Error) Invalid mask profile; use 1-32 characters of a-z, 0-9, _ and -."}}
+target: (not called)
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":0,"latency_ms":0,"bytes":0,"result":"mask_error"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"error","src":""}
+== masking on 11 /
+request: {"method":"GET","url":"http://TARGET/json","mask":"extended"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"[EMAIL]\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"54","content-type":"application/json","x-pii-masked":"email=1","x-pii-masked-total":"1","x-pii-profile":"extended","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: POST /v1/mask profile="extended" content-type="application/json" content-encoding=[] authorization=[] body="{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}"
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok","mask_profile":"extended","masked_total":1}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 12 /cli
+request: {"method":"GET","url":"http://TARGET/json","mask":"extended","accessToken":"pat-11111111-2222-4333-8444-555555555555"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"[EMAIL]\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"54","content-type":"application/json","x-pii-masked":"email=1","x-pii-masked-total":"1","x-pii-profile":"extended","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: POST /v1/mask profile="extended" content-type="application/json" content-encoding=[] authorization=[] body="{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}"
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","user_id":"pat:clpat1","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok","mask_profile":"extended","masked_total":1}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 13 /cli
+request: {"method":"GET","url":"http://TARGET/json","accessToken":"pat-11111111-2222-4333-8444-555555555555"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"68","content-type":"application/json","x-pii-masked-total":"5","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","user_id":"pat:clpat1","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 14 /cli
+request: {"method":"GET","url":"http://TARGET/json","mask":"log","accessToken":"pat-99999999-2222-4333-8444-555555555555"}
+response: 200 {"success": false, "data":{"message":"(Proxy Error) Unauthorized request; send a valid Hoppscotch personal access token as accessToken."}}
+target: (not called)
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"anonymous","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":0,"latency_ms":0,"bytes":0,"result":"denied_pat","mask_profile":"log"}
+siem: {"siem_audit":"v1","time":"T","user":"anonymous","action":"api.get","target":"127.0.0.1","result":"denied","src":""}
+== masking on 15 /
+request: {"method":"GET","url":"http://TARGET/range.csv","headers":{"range":"bytes=0-3","If-Range":"\"fictional-etag\""}}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"id,name,email\n7,Fictional Kim,zq7marker@example.com\n8,Fictional Lee,other@example.com\n","statusText":"OK","headers":{"accept-ranges":"bytes","content-length":"86","content-type":"text/csv; charset=utf-8"}}
+target: GET /range.csv If-Range=["\"fictional-etag\""] Range=["bytes=0-3"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/range.csv","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":86,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 16 /cli
+request: {"method":"GET","url":"http://TARGET/range.csv","headers":{"Range":"bytes=4-7"},"accessToken":"pat-11111111-2222-4333-8444-555555555555"}
+response: 200 {"success":true,"isBinary":false,"status":206,"data":"ame,","statusText":"Partial Content","headers":{"accept-ranges":"bytes","content-length":"4","content-range":"bytes 4-7/86","content-type":"text/csv; charset=utf-8"}}
+target: GET /range.csv Range=["bytes=4-7"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","user_id":"pat:clpat1","method":"GET","url":"http://TARGET/range.csv","host":"127.0.0.1","status":206,"latency_ms":0,"bytes":4,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking on 17 /
+request: {"method":"GET","url":"http://TARGET/reason"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}","statusText":"Fictional zq7marker@example.com","headers":{"content-length":"68","content-type":"application/json"}}
+target: GET /reason Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/reason","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
+== masking off 1 /
+request: {"method":"GET","url":"http://TARGET/json","mask":"log"}
+response: 200 {"success":false,"data":{"message":"(Proxy Error) Masking is not enabled on this proxy."}}
+target: (not called)
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":0,"latency_ms":0,"bytes":0,"result":"mask_error","mask_profile":"log"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"error","src":""}
+== masking off 2 /
+request: {"method":"GET","url":"http://TARGET/json"}
+response: 200 {"success":true,"isBinary":false,"status":200,"data":"{\"user\":{\"id\":7,\"email\":\"zq7marker@example.com\"},\"note\":\"fictional\"}","statusText":"OK","headers":{"content-length":"68","content-type":"application/json","x-pii-masked-total":"5","x-request-id":"fixed-1"}}
+target: GET /json Accept-Encoding=["gzip"] User-Agent=["Proxyscotch/1.1"] Via=["Proxyscotch/1.1"] X-Forwarded-For=["192.0.2.1:1234"] body=""
+masker: (not called)
+audit: {"audit":"hoppscotch","timestamp":"T","env":"","user":"dev@example.com","method":"GET","url":"http://TARGET/json","host":"127.0.0.1","status":200,"latency_ms":0,"bytes":68,"result":"ok"}
+siem: {"siem_audit":"v1","time":"T","user":"dev@example.com","action":"api.get","target":"127.0.0.1","result":"success","src":""}
