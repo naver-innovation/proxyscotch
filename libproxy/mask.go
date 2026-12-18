@@ -21,17 +21,24 @@ package libproxy
 //     싣고 대상 API 로는 보내지 않으며, 로그와 오류 문구에 남기지 않는다. 파일이 바뀌어도 다시 읽지 않으므로 키를 바꾸면 다시 띄운다.
 //     설정하지 않으면 헤더를 보내지 않는다 - 인증을 요구하는 마스킹 서비스는 401 을 주므로 결과는 실패이고 원문은 나가지 않는다.
 //   - 프로필 이름은 [a-z0-9_-]{1,32} 만 받는다. 기본 프로필이 없을 때 요청의 mask 가 이 꼴이 아니면 대상 API 를 부르기 전에 오류로 끝낸다.
-//   - 가리는 호출은 대상에 보내기 전에 요청 헤더 Range 와 If-Range 를 지운다. 본문을 몇 바이트씩 나눠 받으면 마스킹 서비스가 조각마다
-//     따로 가려서 아무것도 찾지 못하고, 조각을 이어 붙이면 원문이 다시 나오기 때문이다. 그래도 대상이 206 을 주거나 Content-Range 를
-//     보내면(일부만 온 본문) 마스킹 서비스를 부르지 않고 실패로 끝낸다: "(Proxy Error) Masking failed: partial_content".
+//   - 가리는 호출은 대상에 보내기 전에 요청 헤더 Range · If-Range · Accept-Encoding 을 지운다.
+//     Range · If-Range 를 지우는 것은 본문을 몇 바이트씩 나눠 받으면 마스킹 서비스가 조각마다 따로 가려서 아무것도 찾지 못하고,
+//     조각을 이어 붙이면 원문이 다시 나오기 때문이다. 그래도 대상이 206 을 주거나 Content-Range 를 보내면(일부만 온 본문)
+//     마스킹 서비스를 부르지 않고 실패로 끝낸다: "(Proxy Error) Masking failed: partial_content".
+//     Accept-Encoding 을 지우는 것은 호출자가 정하면 Go 클라이언트가 응답을 풀지 않아, 압축된 본문을 마스킹 서비스가 거절하고
+//     호출자는 오류를 받기 때문이다. 지우면 Go 클라이언트가 gzip 을 직접 요청하고 gzip 으로 온 본문을 풀어 주므로(이때 대상 응답의
+//     Content-Encoding 과 Content-Length 는 지워진다) 호출자는 가린 본문을 받는다. 가리지 않는 호출은 Accept-Encoding 을 그대로 보낸다.
 //   - 대상 응답 본문을 다 읽은 직후, banned-outputs 치환과 base64 변환(wantsBinary)보다 앞에서 POST <주소>/v1/mask?profile=<프로필> 로
 //     본문을 넘긴다. 대상의 상태 코드와 관계없이 부른다(오류 응답에도 개인정보가 있을 수 있다). 본문이 비었으면 부르지 않고 0건으로 친다.
-//     대상 응답의 Content-Type 과 Content-Encoding(값 전부)을 그대로 넘긴다. 처리 방식은 마스킹 서비스가 정하고, JSON · 글이 아닌
-//     본문(이진 응답)과 압축된 채로 온 본문은 마스킹 서비스가 415 로 거절하므로 오류다. 호출자가 Accept-Encoding 을 직접 보내지 않으면
-//     Go 클라이언트가 gzip 을 풀어 주므로, 압축된 채로 오는 것은 호출자가 Accept-Encoding 을 정한 경우다.
-//     기본 프로필이 있으면 이진 응답(파일 내려받기 등)도 모두 이 실패가 된다 - 가리지 못한 본문은 내보내지 않는다.
-//   - 상태 200 이고 X-PII-Profile 이 정확히 한 번 와서 이 호출의 프로필과 같을 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과,
-//     200 이 아닌 상태, 프로필 불일치, X-PII-Profile 이 없거나 두 번 이상 옴, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고
+//     대상 응답의 Content-Type 과 Content-Encoding(값 전부)을 그대로 넘긴다. 처리 방식은 마스킹 서비스가 정한다.
+//     압축된 채로 온 본문은 마스킹 서비스가 415 로 거절하므로 오류다. 가리는 호출은 Accept-Encoding 을 지우므로, 압축된 채로 오는 것은
+//     대상이 요청하지 않은 압축(br, deflate 등)을 보낸 경우다 - Go 클라이언트는 자기가 요청한 gzip 만 푼다.
+//     JSON · 글이 아닌 본문(이진 응답)은 마스킹 서비스 설정에 따라 415 로 거절하거나(오류) 원문을 통과시킨다(X-PII-Passthrough: true,
+//     아래 Audit 줄). 거절하는 설정에서 기본 프로필이 있으면 이진 응답(파일 내려받기 등)도 모두 실패가 된다 - 가리지 못한 본문은
+//     마스킹 서비스가 통과시켰다고 알린 경우 말고는 내보내지 않는다.
+//   - 상태 200 이고 X-PII-Profile 이 정확히 한 번 와서 이 호출의 프로필과 같고, X-PII-Passthrough 가 없거나 정확히 한 번 true 또는 false 로
+//     올 때만 성공이다. 그 밖의 모든 경우(연결 실패, 시간 초과, 200 이 아닌 상태, 프로필 불일치, X-PII-Profile 이 없거나 두 번 이상 옴,
+//     X-PII-Passthrough 가 두 번 이상 오거나 true · false 가 아님, 응답을 읽다 실패)는 프록시 오류 본문으로 답하고
 //     대상 본문은 어떤 부분도 내보내지 않는다. 문구에는 실패했다는 것과 마스킹 서비스의 오류 코드만 싣는다:
 //     "(Proxy Error) Masking failed: <코드>", 코드가 없으면 "(Proxy Error) Masking failed.".
 //     401 은 키 문제임을 알 수 있게 상태를 붙인다: "(Proxy Error) Masking failed: <코드, 없으면 unauthorized> (401)".
@@ -48,6 +55,10 @@ package libproxy
 //     mask_profile 이 없다. 기본 프로필로 가린 호출에는 mask_default: true 를 더한다 - 설정은 바뀌고 기록은 오래 남으므로,
 //     그 호출을 서버가 정한 프로필로 가렸는지(호출자가 끄거나 고를 수 없었는지)를 그때의 배포 설정을 찾지 않고 줄 하나로 알 수 있게 한다.
 //     기본 프로필이 없는 배포의 줄은 지금과 같다.
+//     마스킹 서비스가 원문을 통과시켰다고 알린 호출(X-PII-Passthrough: true)에는 mask_passthrough: true 를 더한다. 통과한 응답도
+//     X-PII-Masked-Total 은 0 이라, masked_total 만으로는 가리지 않은 원문을 받은 호출과 가렸는데 0건인 호출을 구분할 수 없다.
+//     SIEM 줄에는 싣지 않는다 - 정해진 수집 계약 형식이고(키 7개), result 는 통과 여부와 관계없이 지금 규칙대로 정하며,
+//     통과 여부는 rid 로 이 Audit 줄을 찾아 본다.
 //     본문 · 가린 값 · 탐지된 값 · 키는 어디에도 기록하지 않는다.
 //   - 마스킹 호출은 HTTP(S)_PROXY(egress 프록시)를 타지 않고 바로 붙는다. 주소는 클러스터 안 서비스 주소나 내부 도메인일 수 있다.
 //     리다이렉트는 따라가지 않는다.
@@ -251,12 +262,17 @@ func (e *maskError) message() string {
 	return "Masking failed."
 }
 
-// maskRangeHeaders 는 가리는 호출에서 대상에 보내지 않는 요청 헤더다. 일부만 받은 본문은 가릴 수 없다.
-var maskRangeHeaders = []string{"Range", "If-Range"}
+// maskStrippedRequestHeaders 는 가리는 호출에서 대상에 보내지 않는 요청 헤더다.
+//   - Range, If-Range: 일부만 받은 본문은 가릴 수 없다.
+//   - Accept-Encoding: 호출자가 정하면 Go 클라이언트가 응답을 풀지 않아, 압축된 채로 온 본문을 마스킹 서비스가 거절한다.
+//     지우면 Go 클라이언트(http.DefaultTransport, DisableCompression 꺼짐)가 gzip 을 직접 요청하고, gzip 으로 온 본문을 풀고
+//     Content-Encoding 과 Content-Length 를 지운다. 요청하지 않은 압축(br, deflate 등)은 풀지 않으므로 지금처럼 마스킹 서비스가 거절한다.
+var maskStrippedRequestHeaders = []string{"Range", "If-Range", "Accept-Encoding"}
 
-// stripRangeHeaders 는 가리는 호출의 대상 요청에서 Range 와 If-Range 를 지운다. Header.Set 이 이름을 정규화하므로 대소문자 변형도 지워진다.
-func stripRangeHeaders(h http.Header) {
-	for _, k := range maskRangeHeaders {
+// stripMaskRequestHeaders 는 가리는 호출의 대상 요청에서 maskStrippedRequestHeaders 를 지운다.
+// Header.Set 이 이름을 정규화하므로 대소문자 변형도 지워진다.
+func stripMaskRequestHeaders(h http.Header) {
+	for _, k := range maskStrippedRequestHeaders {
 		h.Del(k)
 	}
 }
@@ -286,6 +302,8 @@ func maskResponse(ctx context.Context, a *auditRecord, profile string, status in
 	if n, err := strconv.Atoi(pii["x-pii-masked-total"]); err == nil {
 		a.maskedTotal = &n
 	}
+	// callMaskService 가 값을 확인했다(없음, true, false 중 하나)
+	a.maskPassthrough = pii["x-pii-passthrough"] == "true"
 	return masked, nil
 }
 
@@ -342,6 +360,11 @@ func callMaskService(ctx context.Context, profile string, upstream http.Header, 
 	if got := resp.Header.Values("X-PII-Profile"); len(got) != 1 || got[0] != profile {
 		return nil, nil, &maskError{reason: "masking service did not answer with exactly one X-PII-Profile equal to the requested profile"}
 	}
+	// 원문을 통과시켰는지도 같은 기준으로 본다. 두 번 오거나 true · false 가 아니면 받은 본문이 가린 것인지 원문인지 알 수 없어
+	// Audit 줄에 바르게 적을 수 없다. 첫 값만 보면 false 뒤에 true 가 와도 가린 것으로 적어 버린다.
+	if !validMaskPassthrough(resp.Header.Values("X-PII-Passthrough")) {
+		return nil, nil, &maskError{reason: "masking service answered an X-PII-Passthrough that is not exactly one true or false"}
+	}
 	pii := map[string]string{}
 	for _, k := range maskResponseHeaders {
 		if v := resp.Header.Get(k); v != "" {
@@ -349,6 +372,18 @@ func callMaskService(ctx context.Context, profile string, upstream http.Header, 
 		}
 	}
 	return out, pii, nil
+}
+
+// validMaskPassthrough 는 마스킹 응답의 X-PII-Passthrough 값이 계약대로인지 본다. 없거나(가렸다), 정확히 한 번 온 true(원문 통과)
+// 또는 false(가렸다)만 받는다. X-PII-Profile 처럼 대소문자까지 그대로 비교한다.
+func validMaskPassthrough(values []string) bool {
+	switch len(values) {
+	case 0:
+		return true
+	case 1:
+		return values[0] == "true" || values[0] == "false"
+	}
+	return false
 }
 
 // maskServiceErrorCode 는 마스킹 서비스 오류 본문({"error":"<코드>","message":"..."})에서 코드만 꺼낸다. 이름 꼴이 아니면 버린다.

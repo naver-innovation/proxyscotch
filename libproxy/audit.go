@@ -16,7 +16,8 @@ package libproxy
 //   - src 는 앞단 프록시가 판정해 넘긴 출발지(hopp_src)다. IP 가 아니면 비운다.
 //
 // 응답 본문을 가리는 호출은 Audit 줄 끝에 mask_profile · masked_total 을 더 쓰고, PROXYSCOTCH_MASK_DEFAULT 의 프로필로 가린 호출은
-// mask_default: true 도 쓴다(mask.go). 마스킹 실패는 result=mask_error 이고 SIEM 줄은 그대로 아래 규칙을 따라 error 다.
+// mask_default: true 도 쓴다. 마스킹 서비스가 원문을 통과시켰다고 알린 호출은 mask_passthrough: true 를 쓴다(SIEM 줄에는 싣지 않는다).
+// 모두 mask.go 에 설명이 있다. 마스킹 실패는 result=mask_error 이고 SIEM 줄은 그대로 아래 규칙을 따라 error 다.
 // 기본 프로필과 다른 mask 를 거절한 호출은 result=denied_mask_profile 이고 SIEM 줄에서는 denied 다.
 
 import (
@@ -53,10 +54,12 @@ type auditRecord struct {
 	status int
 	bytes  int
 	result string
-	// mask.go - 이 호출에 쓴 프로필, 마스킹 서비스가 알려 준 가린 건수, 기본 프로필(PROXYSCOTCH_MASK_DEFAULT)로 정했는지
-	maskProfile string
-	maskedTotal *int
-	maskDefault bool
+	// mask.go - 이 호출에 쓴 프로필, 마스킹 서비스가 알려 준 가린 건수, 기본 프로필(PROXYSCOTCH_MASK_DEFAULT)로 정했는지,
+	// 마스킹 서비스가 원문을 통과시켰는지(X-PII-Passthrough: true)
+	maskProfile     string
+	maskedTotal     *int
+	maskDefault     bool
+	maskPassthrough bool
 }
 
 type auditLine struct {
@@ -74,9 +77,10 @@ type auditLine struct {
 	Bytes     int    `json:"bytes"`
 	Result    string `json:"result"`
 	// 응답 본문을 가리는 호출에만 쓴다. 기존 필드 뒤에 둔다(mask.go)
-	MaskProfile string `json:"mask_profile,omitempty"`
-	MaskedTotal *int   `json:"masked_total,omitempty"`
-	MaskDefault bool   `json:"mask_default,omitempty"`
+	MaskProfile     string `json:"mask_profile,omitempty"`
+	MaskedTotal     *int   `json:"masked_total,omitempty"`
+	MaskDefault     bool   `json:"mask_default,omitempty"`
+	MaskPassthrough bool   `json:"mask_passthrough,omitempty"`
 }
 
 // siemLine 은 감사 수집 계약 형식이다. 첫 키가 siem_audit 이어야 수집되므로 키 순서를 struct 로 고정한다(map 은 키를 정렬한다).
@@ -127,9 +131,10 @@ func (a *auditRecord) emit() {
 		Bytes:     a.bytes,
 		Result:    a.result,
 
-		MaskProfile: a.maskProfile,
-		MaskedTotal: a.maskedTotal,
-		MaskDefault: a.maskDefault,
+		MaskProfile:     a.maskProfile,
+		MaskedTotal:     a.maskedTotal,
+		MaskDefault:     a.maskDefault,
+		MaskPassthrough: a.maskPassthrough,
 	})
 	if err != nil {
 		ErrorLogger.Printf("Failed to encode audit line: %v", err)

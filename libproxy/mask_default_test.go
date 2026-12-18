@@ -207,7 +207,7 @@ func decodeBinary(t *testing.T, resp Response) string {
 }
 
 // 기본 프로필로 가리는 호출도 실패하면 원문 대신 프록시 오류로 답한다(마스킹 서비스의 거절 · 연결 실패 · 시간 초과 · 다른 프로필).
-// 실패 경우 전부는 TestMaskFailuresNeverReturnTheBody 가 기본 프로필로도 돌린다. 여기서는 압축된 본문을 본다.
+// 실패 경우 전부는 TestMaskFailuresNeverReturnTheBody 가 기본 프로필로도 돌린다. 여기서는 대상이 요청하지 않은 압축으로 보낸 본문을 본다.
 func TestMaskDefaultCompressedBodyFails(t *testing.T) {
 	m := newFakeMasker(t, maskLikeService)
 	withMaskDefault(t, m.URL, "log")

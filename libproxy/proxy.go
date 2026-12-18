@@ -642,9 +642,9 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	for k, v := range requestData.Headers {
 		proxyRequest.Header.Set(k, v)
 	}
-	// [wasl] 가리는 호출은 본문을 나눠 받지 못하게 한다 (mask.go)
+	// [wasl] 가리는 호출은 본문을 나눠 받지 못하게 하고, 압축은 Go 클라이언트가 요청하고 풀게 한다 (mask.go)
 	if maskProfile != "" {
-		stripRangeHeaders(proxyRequest.Header)
+		stripMaskRequestHeaders(proxyRequest.Header)
 	}
 
 	proxyRequest.Header.Set("X-Forwarded-For", request.RemoteAddr)
