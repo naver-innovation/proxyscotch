@@ -453,6 +453,21 @@ func TestMaskFailuresNeverReturnTheBody(t *testing.T) {
 			reply: func(w http.ResponseWriter, r *http.Request, body []byte) {
 				http.Redirect(w, r, redirectTo.URL+"/elsewhere", http.StatusTemporaryRedirect)
 			}, message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		// X-PII-Passthrough 도 X-PII-Profile 처럼 없거나 정확히 한 번 true · false 여야 한다. 아니면 받은 본문이 원문인지 알 수 없다
+		{name: "passthrough header twice, false first", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough("false", "true"), message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "passthrough header twice, true first", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough("true", "false"), message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "passthrough header twice, both true", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough("true", "true"), message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "passthrough header upper case", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough("TRUE"), message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "passthrough header 1", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough("1"), message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "passthrough header empty", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough(""), message: "(Proxy Error) Masking failed.", targetCalls: 1},
+		{name: "passthrough header true, false in one value", contentType: "application/json", mask: "log",
+			reply: maskReplyPassthrough("true, false"), message: "(Proxy Error) Masking failed.", targetCalls: 1},
 	}
 	// 대상 API 를 부른 뒤의 실패는 PROXYSCOTCH_MASK_DEFAULT 로 가리는 호출(mask 없음)에서도 같아야 한다.
 	// 대상을 부르기 전의 실패(형식이 틀린 프로필, 마스킹이 꺼져 있음)는 기본 프로필이 있으면 시작할 때 막힌다(TestMaskDefaultRefusesStart).
@@ -513,8 +528,10 @@ func maskFailureCase(t *testing.T, c maskFailure, viaDefault bool, redirectTo *f
 		if a["result"] != "mask_error" {
 			t.Errorf("audit result = %v, want mask_error", a["result"])
 		}
-		if _, ok := a["masked_total"]; ok {
-			t.Errorf("audit line has masked_total on failure: %s", r.audit)
+		for _, k := range []string{"masked_total", "mask_passthrough"} {
+			if _, ok := a[k]; ok {
+				t.Errorf("audit line has %s on failure: %s", k, r.audit)
+			}
 		}
 		if viaDefault && (a["mask_profile"] != c.mask || a["mask_default"] != true) {
 			t.Errorf("audit line must name the default profile it tried: %s", r.audit)
@@ -590,7 +607,8 @@ func TestMaskReplacesTargetPIIHeaders(t *testing.T) {
 func TestMaskForwardsContentEncoding(t *testing.T) {
 	m := newFakeMasker(t, maskLikeService)
 	withMask(t, m.URL)
-	// 호출자가 Accept-Encoding 을 정하면 Go 클라이언트가 풀지 않아 Content-Encoding 이 그대로 온다
+	// 가리는 호출은 호출자의 Accept-Encoding 을 지우지만, 대상이 요청하지 않은 압축으로 보내면 Go 클라이언트는 풀지 않아
+	// Content-Encoding 이 그대로 온다(TestMaskUnrequestedCompressionFails 에도 있다)
 	target := newFakeMaskTarget(t, http.StatusOK, http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"deflate", "br"}}, maskJSONBody)
 	r := maskCall(t, Request{Url: target.URL + "/x", Method: "GET", Mask: "log", Headers: map[string]string{"Accept-Encoding": "br"}}, "/")
 	if got := r.errorMessage(t); got != "(Proxy Error) Masking failed: unsupported_content_encoding" {
