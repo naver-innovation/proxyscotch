@@ -738,7 +738,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		atomic.AddUint64(&totalErrors, 1)
 		ErrorLogger.Printf("Failed to execute proxied request to %s: %v", logURL(proxyRequest.URL.String()), logErr(err))
 		audit.result = "upstream_error"
-		message := "Request failed: " + err.Error()
+		message := "Request failed: " + upstreamErrorText(err) // [wasl] 리다이렉트된 주소의 토큰을 가린다 (headermask.go)
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) && urlErr.Timeout() {
 			message = fmt.Sprintf("Request failed: target did not respond within %s", upstreamTimeout)
@@ -776,7 +776,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	responseData.Headers = headerToArray(proxyResponse.Header)
+	// [wasl] 로그인 쿠키와 토큰의 값은 마스킹 서비스와 관계없이 모든 호출에서 가린다 (headermask.go)
+	responseData.Headers = maskedHeaders(proxyResponse.Header)
 	audit.result, audit.bytes = "ok", len(responseBytes)
 
 	// [wasl] 가리는 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)

@@ -265,11 +265,11 @@ func logURL(raw string) string {
 	return sanitizeLogInput(masked)
 }
 
-// logErr 는 client.Do 오류(*url.Error)에 실린 대상 URL 을 가린다. 사용자에게 돌려주는 오류 응답은 그대로 둔다.
+// logErr 는 client.Do 오류(*url.Error)에 실린 대상 URL 을 가린다. 사용자에게 돌려주는 오류 응답은 upstreamErrorText(headermask.go)가 가린다.
 func logErr(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return &url.Error{Op: ue.Op, URL: logURL(ue.URL), Err: ue.Err}
+		return &url.Error{Op: ue.Op, URL: logURL(ue.URL), Err: upstreamCause(ue.Err)}
 	}
 	return err
 }
