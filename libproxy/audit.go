@@ -209,33 +209,13 @@ func siemSource(raw string) string {
 	return ""
 }
 
-// 값을 가릴 쿼리 키. 부분 일치(소문자 비교)와 완전 일치 두 목록으로 둔다 - "code" · "key" 같은 짧은 이름을 부분 일치로 두면
-// countryCode 같은 평범한 키까지 가려진다.
-var (
-	sensitiveQueryParts = []string{"token", "secret", "passw", "apikey", "api_key", "api-key", "accesskey", "access_key",
-		"signature", "credential", "session", "jwt", "bearer", "cookie"}
-	sensitiveQueryKeys = map[string]bool{"code": true, "sig": true, "key": true, "auth": true, "pwd": true, "otp": true}
-)
-
-func isSensitiveQueryKey(k string) bool {
-	k = strings.ToLower(k)
-	if sensitiveQueryKeys[k] {
-		return true
-	}
-	for _, p := range sensitiveQueryParts {
-		if strings.Contains(k, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// maskAuditURL 은 기록용 URL 과 호스트를 돌려준다. userinfo 는 통째로 지우고 민감한 쿼리 값은 *** 로 바꾼다.
-// 파싱하지 못하면 쿼리를 통째로 버린다(값을 남기지 않는 쪽으로 실패).
+// maskAuditURL 은 기록용 URL 과 호스트를 돌려준다. 비밀 값은 응답 헤더와 같은 규칙(maskSecretText, headermask.go)으로 가린다.
+// 기록에는 userinfo 와 fragment 를 통째로 지운다. 파싱하지 못하면 쿼리를 통째로 버린다(값을 남기지 않는 쪽으로 실패).
 func maskAuditURL(raw string) (string, string) {
 	if raw == "" {
 		return "", ""
 	}
+	raw = maskSecretText(raw, true)
 	u, err := url.Parse(raw)
 	if err != nil {
 		if i := strings.IndexAny(raw, "?#"); i >= 0 {
@@ -246,15 +226,7 @@ func maskAuditURL(raw string) (string, string) {
 	u.User = nil
 	u.Fragment = ""
 	if u.RawQuery != "" {
-		q := u.Query()
-		for k, vs := range q {
-			if isSensitiveQueryKey(k) {
-				for i := range vs {
-					vs[i] = "***"
-				}
-			}
-		}
-		u.RawQuery = q.Encode()
+		u.RawQuery = u.Query().Encode()
 	}
 	return u.String(), u.Hostname()
 }

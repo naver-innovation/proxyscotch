@@ -197,6 +197,7 @@ func Initialize(
 ) {
 	// Set up loggers first
 	setupLoggers()
+	log.SetOutput(standardLogFilter{os.Stderr}) // [wasl] (headermask.go)
 
 	// Initialize health metrics
 	startTime = time.Now()
@@ -595,8 +596,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	parsedURL, err := url.Parse(requestData.Url)
 	if err != nil {
 		atomic.AddUint64(&totalErrors, 1)
-		ErrorLogger.Printf("Invalid URL from %s: %v", clientIP, err)
-		_, writeErr := fmt.Fprintln(response, proxyErrorBody("Invalid URL: "+err.Error()))
+		ErrorLogger.Printf("Invalid URL from %s: %v", clientIP, logErr(err))
+		_, writeErr := fmt.Fprintln(response, proxyErrorBody("Invalid URL: "+upstreamErrorText(err)))
 		if writeErr != nil {
 			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
 		}
@@ -727,7 +728,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	}
 
 	var client = &http.Client{
-		Timeout: upstreamTimeout,
+		Timeout:   upstreamTimeout,
+		Transport: targetTransport, // [wasl] 응답 헤더의 크기를 제한한다 (headermask.go)
 	}
 
 	DebugLogger.Printf("Sending proxied request to %s", logURL(proxyRequest.URL.String()))
@@ -763,12 +765,13 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	var responseData Response
 	responseData.Success = true
 	responseData.Status = proxyResponse.StatusCode
-	responseData.StatusText = strings.Join(strings.Split(proxyResponse.Status, " ")[1:], " ")
+	// [wasl] 사유 문구는 대상이 쓰는 글이라 토큰류의 값을 가린다 (headermask.go)
+	responseData.StatusText = maskSecretText(strings.Join(strings.Split(proxyResponse.Status, " ")[1:], " "), false)
 
 	responseBytes, err := io.ReadAll(proxyResponse.Body)
 	if err != nil {
 		atomic.AddUint64(&totalErrors, 1)
-		ErrorLogger.Printf("Failed to read response body: %v", err)
+		ErrorLogger.Printf("Failed to read response body: %v", upstreamCause(err))
 		_, writeErr := fmt.Fprintln(response, ErrorBodyProxyRequestFailed)
 		if writeErr != nil {
 			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
