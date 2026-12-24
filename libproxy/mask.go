@@ -45,10 +45,11 @@ package libproxy
 //   - 돌려주는 headers: 대상이 보낸 X-PII-* 는 지우고(호출자가 이 헤더를 믿을 수 있게) 마스킹 응답의 X-PII-Profile · X-PII-Masked-Total ·
 //     X-PII-Masked · X-PII-Passthrough 를 넣는다(다른 헤더처럼 이름은 소문자). 본문이 비어 부르지 않았으면 X-PII-Profile 과
 //     X-PII-Masked-Total: 0 을 넣는다. Content-Length 는 가린 본문의 길이로 고친다(본문이 비어 바뀌지 않았으면 그대로 둔다 -
-//     HEAD 의 Content-Length 는 GET 본문의 길이다). 그 밖의 헤더는 그대로다 - 응답 헤더 값은 가리지 않는다.
+//     HEAD 의 Content-Length 는 GET 본문의 길이다). 그 밖의 헤더는 마스킹 서비스로 보내지 않는다.
+//     로그인 쿠키와 토큰의 값은 이 파일의 설정과 관계없이 모든 호출에서 이 프로세스가 가린다(headermask.go).
 //   - 가리는 호출의 statusText 는 대상이 보낸 사유 문구 대신 http.StatusText(상태 코드)로 둔다(모르는 코드면 빈 문자열).
-//     사유 문구는 대상이 마음대로 쓰는 글이라 값이 실려 나갈 수 있다. upstream 오류 문구(대상에 닿지 못했거나 HTTP 가 아닌 응답)는
-//     지금처럼 Go 오류를 그대로 싣고 가리지 않는다.
+//     사유 문구는 대상이 마음대로 쓰는 글이라 값이 실려 나갈 수 있다(가리지 않는 호출은 토큰류의 값만 가린다). upstream 오류 문구(대상에 닿지 못했거나 HTTP 가 아닌 응답)는
+//     Go 오류를 싣되 주소에 든 토큰류의 값을 가리고 원인은 아는 문구만 싣는다(headermask.go).
 //   - Audit 줄에 mask_profile 과 masked_total(가린 건수, 가렸을 때만)을 더한다. 실패는 result=mask_error 이고 SIEM 줄에서는 error 다.
 //     mask_profile 은 이 호출에 쓴 프로필이다. 기본 프로필이 없으면 요청한 프로필(형식이 맞을 때만)이고, 있으면 기본 프로필이다.
 //     기본 프로필이 있을 때 요청의 mask 는 쓰지 않으므로 기록하지 않고, 프로필을 정하기 전에 끝난 호출(인증 거부, 다른 프로필 거절)에는
@@ -265,7 +266,7 @@ func (e *maskError) message() string {
 // maskStrippedRequestHeaders 는 가리는 호출에서 대상에 보내지 않는 요청 헤더다.
 //   - Range, If-Range: 일부만 받은 본문은 가릴 수 없다.
 //   - Accept-Encoding: 호출자가 정하면 Go 클라이언트가 응답을 풀지 않아, 압축된 채로 온 본문을 마스킹 서비스가 거절한다.
-//     지우면 Go 클라이언트(http.DefaultTransport, DisableCompression 꺼짐)가 gzip 을 직접 요청하고, gzip 으로 온 본문을 풀고
+//     지우면 Go 클라이언트(targetTransport, DisableCompression 꺼짐)가 gzip 을 직접 요청하고, gzip 으로 온 본문을 풀고
 //     Content-Encoding 과 Content-Length 를 지운다. 요청하지 않은 압축(br, deflate 등)은 풀지 않으므로 지금처럼 마스킹 서비스가 거절한다.
 var maskStrippedRequestHeaders = []string{"Range", "If-Range", "Accept-Encoding"}
 

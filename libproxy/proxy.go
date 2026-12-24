@@ -96,6 +96,8 @@ type HealthResponse struct {
 }
 
 func setupLoggers() {
+	log.SetOutput(standardLogFilter{os.Stderr}) // [wasl] Go 표준 로그가 인용하는 대상 응답을 뺀다 (headermask.go)
+
 	// Create logs directory if it doesn't exist
 	logDir := "logs"
 	if _, err := os.Stat(logDir); os.IsNotExist(err) {
@@ -536,7 +538,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	}
 
 	// Log the proxied request details with sanitized input
-	InfoLogger.Printf("Proxying %s request from %s to %s", sanitizeLogInput(requestData.Method), clientIP, logURL(requestData.Url))
+	InfoLogger.Printf("Proxying %s request from %s to %s", sanitizeLogInput(requestData.Method), clientIP, logURLUpTo(requestData.Url, maxUnauthenticatedURLBytes)) // [wasl] 인증 전이라 짧게
 	audit.method, audit.target = requestData.Method, requestData.Url
 	audit.maskProfile = maskAuditProfile(requestData.Mask) // [wasl] (mask.go)
 
@@ -562,6 +564,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		}
 		return
 	}
+	audit.authenticated = true
 
 	// [wasl] 응답 본문을 가릴 프로필을 정한다(기본 프로필이 있으면 모든 호출). 받을 수 없는 mask(기본 프로필과 다른 이름,
 	// 형식이 틀린 이름, 마스킹이 꺼져 있음)면 대상 API 를 부르기 전에 끝낸다 (mask.go)
@@ -595,8 +598,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	parsedURL, err := url.Parse(requestData.Url)
 	if err != nil {
 		atomic.AddUint64(&totalErrors, 1)
-		ErrorLogger.Printf("Invalid URL from %s: %v", clientIP, err)
-		_, writeErr := fmt.Fprintln(response, proxyErrorBody("Invalid URL: "+err.Error()))
+		ErrorLogger.Printf("Invalid URL from %s: %v", clientIP, logErr(err))
+		_, writeErr := fmt.Fprintln(response, proxyErrorBody("Invalid URL: "+upstreamErrorText(err)))
 		if writeErr != nil {
 			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
 		}
@@ -608,6 +611,17 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		atomic.AddUint64(&totalErrors, 1)
 		ErrorLogger.Printf("Parsed URL is nil from %s", clientIP)
 		_, writeErr := fmt.Fprintln(response, "{\"success\": false, \"data\":{\"message\":\"(Proxy Error) Invalid URL: URL is nil\"}}")
+		if writeErr != nil {
+			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
+		}
+		return
+	}
+
+	// [wasl] 감사 기록에 다 남길 수 없는 호스트는 부르지 않는다 (headermask.go)
+	if len(parsedURL.Host) > maxTargetHostBytes {
+		atomic.AddUint64(&totalErrors, 1)
+		ErrorLogger.Printf("Host too long from %s: %d bytes", clientIP, len(parsedURL.Host))
+		_, writeErr := fmt.Fprintln(response, proxyErrorBody("Invalid URL: host is too long"))
 		if writeErr != nil {
 			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
 		}
@@ -727,7 +741,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	}
 
 	var client = &http.Client{
-		Timeout: upstreamTimeout,
+		Timeout:   upstreamTimeout,
+		Transport: targetTransport, // [wasl] 응답 헤더의 크기를 제한한다 (headermask.go)
 	}
 
 	DebugLogger.Printf("Sending proxied request to %s", logURL(proxyRequest.URL.String()))
@@ -738,7 +753,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		atomic.AddUint64(&totalErrors, 1)
 		ErrorLogger.Printf("Failed to execute proxied request to %s: %v", logURL(proxyRequest.URL.String()), logErr(err))
 		audit.result = "upstream_error"
-		message := "Request failed: " + err.Error()
+		message := "Request failed: " + upstreamErrorText(err) // [wasl] 리다이렉트된 주소의 토큰을 가린다 (headermask.go)
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) && urlErr.Timeout() {
 			message = fmt.Sprintf("Request failed: target did not respond within %s", upstreamTimeout)
@@ -763,12 +778,13 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	var responseData Response
 	responseData.Success = true
 	responseData.Status = proxyResponse.StatusCode
-	responseData.StatusText = strings.Join(strings.Split(proxyResponse.Status, " ")[1:], " ")
+	// [wasl] 사유 문구는 대상이 쓰는 글이라 토큰류의 값을 가린다 (headermask.go)
+	responseData.StatusText = maskSecretText(strings.Join(strings.Split(proxyResponse.Status, " ")[1:], " "), false)
 
 	responseBytes, err := io.ReadAll(proxyResponse.Body)
 	if err != nil {
 		atomic.AddUint64(&totalErrors, 1)
-		ErrorLogger.Printf("Failed to read response body: %v", err)
+		ErrorLogger.Printf("Failed to read response body: %v", upstreamCause(err))
 		_, writeErr := fmt.Fprintln(response, ErrorBodyProxyRequestFailed)
 		if writeErr != nil {
 			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
@@ -776,7 +792,8 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	responseData.Headers = headerToArray(proxyResponse.Header)
+	// [wasl] 로그인 쿠키와 토큰의 값은 마스킹 서비스와 관계없이 모든 호출에서 가린다 (headermask.go)
+	responseData.Headers = maskedHeaders(proxyResponse.Header)
 	audit.result, audit.bytes = "ok", len(responseBytes)
 
 	// [wasl] 가리는 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)

@@ -343,13 +343,9 @@ func TestMaskOffKeepsAcceptEncoding(t *testing.T) {
 	}
 }
 
-// 가리는 호출이 기대는 Go 클라이언트의 자동 gzip 풀기가 켜져 있는지 본다. 프록시는 대상 호출에 http.DefaultTransport 를 쓴다.
+// 가리는 호출이 기대는 Go 클라이언트의 자동 gzip 풀기가 켜져 있는지 본다. 프록시는 대상 호출에 targetTransport 를 쓴다.
 func TestMaskTargetTransportDecompresses(t *testing.T) {
-	tr, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		t.Fatalf("http.DefaultTransport is %T", http.DefaultTransport)
-	}
-	if tr.DisableCompression {
-		t.Error("http.DefaultTransport must not disable compression: masked calls rely on the Go client asking for gzip and decompressing it")
+	if targetTransport.DisableCompression {
+		t.Error("targetTransport must not disable compression: masked calls rely on the Go client asking for gzip and decompressing it")
 	}
 }
