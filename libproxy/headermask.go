@@ -40,8 +40,13 @@ const (
 	maxMaskBytes = 16 << 10
 	// 인증 전에 기록하는 주소의 상한. 누구나 보낼 수 있으므로 더 짧다. 브라우저와 서버가 두루 받는 주소의 길이가 2KB 쯤이다
 	maxUnauthenticatedURLBytes = 2 << 10
-	// 긴 주소에서 남기는 호스트와 포트의 상한. DNS 이름은 253자까지다
-	maxHostBytes = 300
+	// 긴 주소에서 남기는 호스트의 상한. 호스트는 253자까지고 글자 하나의 퍼센트 표기는 12바이트까지라 보통의 호스트는 잘리지 않는다.
+	// Go 가 연결할 때 지우는 글자(soft hyphen 등)를 채우면 이보다 길 수 있어, 풀어낸 호스트가 maxTargetHostBytes 를 넘으면 부르지 않는다.
+	// 퍼센트 표기는 길이를 세 배까지만 늘리므로 실제로 부른 호스트는 기록에서 잘리지 않는다
+	maxHostBytes       = 3 << 10
+	maxTargetHostBytes = maxHostBytes / 3
+	// 긴 주소에서 남기는 스킴의 상한
+	maxSchemeBytes = 300
 	// % 인코딩을 푸는 겹 수. 그보다 깊으면 안을 볼 수 없으므로 통째로 가린다
 	maxDecodeDepth = 5
 	// 풀어낸 공백을 나타내는 글자. 진짜 공백은 글에 든 주소의 끝이지만, 인코딩한 공백은 값의 일부다
@@ -432,7 +437,7 @@ func cutLongURL(s string, limit int) string {
 		return s
 	}
 	scheme, start, end := hostRange(s)
-	if start == end || scheme > maxHostBytes {
+	if start == end || scheme > maxSchemeBytes {
 		return headerMask
 	}
 	userinfo := ""

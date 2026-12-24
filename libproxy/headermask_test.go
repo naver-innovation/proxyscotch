@@ -588,7 +588,7 @@ func TestMaskLongValues(t *testing.T) {
 		{"location", "https://u:" + s + "@h.example.com:8443?a=" + pad, "https://***@h.example.com:8443/***"},
 		{"location", "//h.example.com#" + pad, "//h.example.com/***"},
 		{"location", "/cb?" + s + pad, "***"},
-		{"location", "https://" + pad + "/x", "https://" + pad[:maxHostBytes] + "***/***"},
+		{"location", "https://" + pad + "/x", "https://" + strings.Repeat("a", maxHostBytes) + "***/***"},
 		{"location", pad + "://h.example.com/x", "***"},
 		{"x-a", pad, pad}, {"x-a", pad + "a", "***"}, {"etag", pad + "a", "***"},
 		{"set-cookie", "a=" + pad[2:], "a=***"}, {"set-cookie", "a=" + pad, "***"},
@@ -628,6 +628,62 @@ func TestAuditLongURL(t *testing.T) {
 		}
 		if !strings.Contains(r.logs, "Proxying GET request from 192.0.2.1:1234 to "+want(c.proxying)+"\n") {
 			t.Errorf("%s %d: logs %.600s", c.token, c.n, r.logs)
+		}
+	}
+}
+
+// 호스트는 퍼센트로 적으면 길어지고, Go 는 연결할 때 이름을 정리해 짧은 호스트로 붙는다. 주소가 길어도 붙은 곳은 기록에 남아야 한다.
+func TestAuditLongHost(t *testing.T) {
+	withMask(t, "")
+	sent := ""
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sent = r.Host; r.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	old := targetTransport
+	defer func() { targetTransport = old }()
+	targetTransport = old.Clone()
+	targetTransport.Proxy = http.ProxyURL(proxyURL)
+	const name = "hidden.example.com"
+	hyphens := (maxTargetHostBytes - len(name)) / 2 // soft hyphen 은 2바이트이고 연결할 때 지워진다
+	for _, c := range []struct {
+		scheme, host string
+		called       bool
+	}{
+		{"http", strings.Repeat("%EF%BD%81", 40) + "." + name, true},
+		{"http", strings.Repeat("%C3%A9", 50) + "." + strings.Repeat("%C3%A9", 50) + "." + name, true},
+		{"https", strings.Repeat("%F0%9D%90%80", 50) + "." + name, true},
+		{"https", strings.Repeat("%C2%AD", hyphens) + name, true},
+		{"https", strings.Repeat("%C2%AD", hyphens+1) + name, false},
+		{"https", strings.Repeat("%C2%AD", 20000) + name, false},
+	} {
+		for _, n := range []int{10, maxUnauthenticatedURLBytes, maxMaskBytes} {
+			sent = ""
+			r := maskCall(t, Request{Url: c.scheme + "://" + c.host + "/" + strings.Repeat("p", n), Method: "GET"}, "/")
+			if called := sent != ""; called != c.called || called && !strings.Contains(sent, name) {
+				t.Errorf("%.40s (%d bytes) %d: sent to %.80q", c.host, len(c.host), n, sent)
+			}
+			if !c.called {
+				if m := r.errorMessage(t); !strings.HasSuffix(m, "host is too long") {
+					t.Errorf("message = %.200q", m)
+				}
+				continue
+			}
+			a, _ := r.auditFields(t)
+			for where, got := range map[string]interface{}{"audit host": a["host"], "audit url": a["url"], "siem target": siemFields(t, r.siem)["target"]} {
+				if !strings.Contains(got.(string), name) {
+					t.Errorf("%.40s (%d bytes) %d: %s = %.200q", c.host, len(c.host), n, where, got)
+				}
+			}
+			for _, line := range []string{"Proxying GET request from", "Sending proxied request to"} {
+				i := strings.Index(r.logs, line)
+				if i < 0 || !strings.Contains(strings.SplitN(r.logs[i:], "\n", 2)[0], name) {
+					t.Errorf("%.40s (%d bytes) %d: no host in the %q line", c.host, len(c.host), n, line)
+				}
+			}
 		}
 	}
 }

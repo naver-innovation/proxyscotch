@@ -617,6 +617,17 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	// [wasl] 감사 기록에 다 남길 수 없는 호스트는 부르지 않는다 (headermask.go)
+	if len(parsedURL.Host) > maxTargetHostBytes {
+		atomic.AddUint64(&totalErrors, 1)
+		ErrorLogger.Printf("Host too long from %s: %d bytes", clientIP, len(parsedURL.Host))
+		_, writeErr := fmt.Fprintln(response, proxyErrorBody("Invalid URL: host is too long"))
+		if writeErr != nil {
+			ErrorLogger.Printf("Failed to write error response: %v", writeErr)
+		}
+		return
+	}
+
 	proxyRequest.URL = parsedURL
 
 	if !isAllowedDest(proxyRequest.URL.Hostname()) || isLoopbackTarget(proxyRequest.URL.Hostname()) {
