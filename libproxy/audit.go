@@ -210,10 +210,16 @@ func siemSource(raw string) string {
 }
 
 // maskAuditURL 은 기록용 URL 과 호스트를 돌려준다. 비밀 값은 응답 헤더와 같은 규칙(maskSecretText, headermask.go)으로 가린다.
+// 호스트는 가리기 전의 주소에서 꺼낸다 - 가린 주소에서 꺼내면 호출자가 비밀 값처럼 생긴 호스트로 목적지를 기록에서 지울 수 있다.
 // 기록에는 userinfo 와 fragment 를 통째로 지운다. 파싱하지 못하면 쿼리를 통째로 버린다(값을 남기지 않는 쪽으로 실패).
 func maskAuditURL(raw string) (string, string) {
 	if raw == "" {
 		return "", ""
+	}
+	target, targetErr := url.Parse(raw)
+	host := ""
+	if targetErr == nil {
+		host = target.Hostname()
 	}
 	raw = maskSecretText(raw, true)
 	u, err := url.Parse(raw)
@@ -221,14 +227,17 @@ func maskAuditURL(raw string) (string, string) {
 		if i := strings.IndexAny(raw, "?#"); i >= 0 {
 			raw = raw[:i]
 		}
-		return sanitizeLogInput(raw), ""
+		return sanitizeLogInput(raw), host
+	}
+	if targetErr == nil {
+		u.Host = target.Host
 	}
 	u.User = nil
 	u.Fragment = ""
 	if u.RawQuery != "" {
 		u.RawQuery = u.Query().Encode()
 	}
-	return u.String(), u.Hostname()
+	return u.String(), host
 }
 
 // logURL 은 업스트림 텍스트 로그에 찍는 URL 을 Audit 줄과 같은 규칙으로 가린다.

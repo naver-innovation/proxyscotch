@@ -96,6 +96,8 @@ type HealthResponse struct {
 }
 
 func setupLoggers() {
+	log.SetOutput(standardLogFilter{os.Stderr}) // [wasl] Go 표준 로그가 인용하는 대상 응답을 뺀다 (headermask.go)
+
 	// Create logs directory if it doesn't exist
 	logDir := "logs"
 	if _, err := os.Stat(logDir); os.IsNotExist(err) {
@@ -197,7 +199,6 @@ func Initialize(
 ) {
 	// Set up loggers first
 	setupLoggers()
-	log.SetOutput(standardLogFilter{os.Stderr}) // [wasl] (headermask.go)
 
 	// Initialize health metrics
 	startTime = time.Now()

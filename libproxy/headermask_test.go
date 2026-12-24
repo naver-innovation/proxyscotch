@@ -24,6 +24,39 @@ const (
 	fakeJWT    = "eyJmaWN0aW9uYWwiOjF9.eyJzdWIiOiJub2JvZHkifQ.c2lnbmF0dXJl"
 )
 
+// HTTP/2 대상도 같은 상한에 걸리고, 이유가 보인다.
+func TestResponseHeaderLimitHTTP2(t *testing.T) {
+	withMask(t, "")
+	count, size := 0, 0
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("proto = %s", r.Proto)
+		}
+		for i := 0; i < count; i++ {
+			w.Header().Add("X-A", strings.Repeat("x", size))
+		}
+	}))
+	target.EnableHTTP2 = true
+	target.StartTLS()
+	defer target.Close()
+	old := targetTransport
+	defer func() { targetTransport = old }()
+	targetTransport = old.Clone()
+	targetTransport.TLSClientConfig = &tls.Config{RootCAs: target.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
+	for _, c := range []struct {
+		count, size int
+		want        string
+	}{
+		{400, 3 << 10, "response header list larger than advertised limit"}, // 되풀이되는 헤더라 압축된 크기는 작다
+		{40, 64 << 10, "(the response headers may exceed 1048576 bytes)"},
+	} {
+		count, size = c.count, c.size
+		if m := maskCall(t, Request{Url: target.URL + "/x", Method: "GET"}, "/").errorMessage(t); !strings.Contains(m, c.want) {
+			t.Errorf("%d headers of %d bytes: message = %q", c.count, c.size, m)
+		}
+	}
+}
+
 func checkMask(t *testing.T, cases [][3]string) {
 	t.Helper()
 	for _, c := range cases {
@@ -40,7 +73,7 @@ func TestMaskSetCookie(t *testing.T) {
 		{"SID=" + s + "; Path=/; " + day + "; HttpOnly; Secure; SameSite=Lax", "SID=***; Path=/; " + day + "; HttpOnly; Secure; SameSite=Lax"},
 		{"a=" + s, "a=***"},
 		{"a=b=" + s + "==; Max-Age=60;Domain=example.com", "a=***; Max-Age=60;Domain=example.com"},
-		{"a=" + s + "; PATH=/app; hTTPoNLY; Partitioned; Priority=High; Version=1; Discard; Domain=.example.com", "a=***; PATH=/app; hTTPoNLY; Partitioned; Priority=High; Version=1; Discard; Domain=.example.com"},
+		{"a=" + s + "; PATH=/app; hTTPoNLY; Partitioned; Priority=High; Version=1; Discard; SameParty; Domain=.example.com", "a=***; PATH=/app; hTTPoNLY; Partitioned; Priority=High; Version=1; Discard; SameParty; Domain=.example.com"},
 		{"a=" + s + "; Domain=localhost; Max-Age=-1; Expires=0", "a=***; Domain=localhost; Max-Age=-1; Expires=0"},
 		{"a=" + s + "; Expires=Wed, 21-Oct-2099 07:28:00 GMT", "a=***; Expires=Wed, 21-Oct-2099 07:28:00 GMT"},
 		{"a=" + s + "; Expires=Thu Jan 01 1970 00:00:00 GMT+0000", "a=***; Expires=Thu Jan 01 1970 00:00:00 GMT+0000"},
@@ -84,6 +117,7 @@ func TestMaskSecretNames(t *testing.T) {
 		"client_secret credential session session_id phpsessid jwt bearer authorization x_csrf client_assertion code_verifier oauth_verifier SAMLResponse " +
 		"password passwd pwd otp passcode api_key apikey access_key auth_key subscription-key function_key functions_key private_key master_key shared_key signing_key encryption_key " +
 		"auth_code authorization_code oobCode verification_code verify_code reset_code login_code otp_code device_code user_code activation_code confirmation_code recovery_code mfa_code sms_code " +
+		"passphrase password_reset password_name session_name session_reset pass pin totp otpcode invite_code email_code signin_code exchange_code next_api_token page_bot_token access_control_token " +
 		"page_access_token next_auth_token page_refresh_token next_id_token page_login_token page_user_token sync_accesstoken")
 	for _, name := range both {
 		checkMask(t, [][3]string{
@@ -94,7 +128,7 @@ func TestMaskSecretNames(t *testing.T) {
 	for _, name := range strings.Fields("code sig signature key cookie X-Amz-Signature data[token] %74oken") {
 		checkMask(t, [][3]string{{"location", "/cb?" + name + "=" + fakeSecret + "&b=2", "/cb?" + name + "=***&b=2"}})
 	}
-	for _, name := range strings.Fields("authorization proxy-authorization x-auth-token ocp-apim-subscription-key x-vault-token accesstoken") {
+	for _, name := range strings.Fields("authorization proxy-authorization x-auth-token ocp-apim-subscription-key x-vault-token accesstoken access-control-token") {
 		checkMask(t, [][3]string{{name, fakeSecret, "***"}})
 	}
 	for _, scheme := range strings.Fields("Bearer Basic digest Token Negotiate DPoP") {
@@ -104,9 +138,13 @@ func TestMaskSecretNames(t *testing.T) {
 
 // 비밀 값이 아닌 이름은 그대로다. 값은 걸리면 가려질 만큼 길게 둔다.
 func TestMaskKeepsOrdinaryNames(t *testing.T) {
-	names := strings.Fields("lang state page countryCode error_code cache_key keyword author tokenizer max_tokens page_token pageToken nextPageToken author_code")
+	names := strings.Fields("lang state page countryCode error_code cache_key keyword author tokenizer max_tokens page_token pageToken nextPageToken author_code footprint hotplug api_keyword")
 	for _, w := range strings.Fields("type expires expire expiry expiration expired in at ttl timeout duration lifetime count limit remaining reset used usage length " +
-		"cost balance status valid active enabled disabled required supported policy consent algorithm alg method header param parameter name issued version age") {
+		"cost balance status valid active enabled disabled required supported policy consent algorithm alg method header param parameter name issued version age domain path") {
+		if w == "reset" || w == "name" {
+			names = append(names, "token_"+w, "api_key_"+w)
+			continue
+		}
 		names = append(names, "session_"+w)
 	}
 	for _, w := range strings.Fields("page next prev previous continuation cursor sync nextpage") {
@@ -139,7 +177,12 @@ func TestMaskKeepsOrdinaryHeaders(t *testing.T) {
 		{"www-authenticate", "Bearer error=invalid_token"},
 		{"access-control-allow-headers", "Authorization, X-Auth-Token"},
 		{"access-control-allow-credentials", "yes-please"},
+		{"access-control-expose-headers", "X-Auth-Token"},
 		{"x-code", "SUCCESS"},
+		{"x-no-cookie", "true"},
+		{"x-user-total-tokens", "14998"},
+		{"x-debug", "tokens=1500"},
+		{"x-total", "a=1&b=2/3"},
 		{"x-content-signature", "sha256-abcdef"},
 		{"x-message", "invalid token: expired"},
 		{"content-disposition", `attachment; filename="report;code=final.txt"`},
@@ -167,6 +210,8 @@ func TestMaskShortValues(t *testing.T) {
 		{"location", "/err?code=S1", "/err?code=***"},
 		{"x-otp", "123", "***"},
 		{"x-otp", "true", "true"},
+		{"x-auth-tokens", "a14998", "***"},
+		{"cookie", "1", "***"},
 		{"location", "/v?otp=123&pwd=123&passcode=123&password=123&reset_code=123", "/v?otp=***&pwd=***&passcode=***&password=***&reset_code=***"},
 	})
 }
@@ -180,6 +225,11 @@ func TestMaskURLs(t *testing.T) {
 		{"location", "/#/cb?access_token=" + s, "/#/cb?access_token=***"},
 		{"location", "/?token==" + s, "/?token=***"},
 		{"content-location", "/?token=a " + s, "/?token=***"},
+		{"x-oauth-result", "expires=1&session=ab/" + s + "&code=a;b/" + s, "expires=1&session=***&code=***"},
+		// 호스트와 포트는 남긴다
+		{"location", "https://eyJaaaaaaaa.x.y.example.com:8443/a?token=" + s, "https://eyJaaaaaaaa.x.y.example.com:8443/a?token=***"},
+		{"location", "//u:" + s + "@token=a.example.com/b?token=" + s, "//***@token=a.example.com/b?token=***"},
+		{"location", "/token=" + s + "/orders/1?a=1", "/token=***/orders/1?a=1"},
 		{"location", "/?a=1;token=" + s + "&b=2", "/?a=1;token=***&b=2"},
 		{"location", "/?a=1;sid=" + s, "/?a=1;sid=***"},
 		{"location", `/?token="` + s + `"`, `/?token="***"`},
@@ -269,9 +319,14 @@ func TestMaskLongValuesInLinearTime(t *testing.T) {
 		if strings.HasPrefix(c[1], "%25") {
 			value = "%" + strings.Repeat("25", maxResponseHeaderBytes/2)
 		}
-		start := time.Now()
-		maskHeaderValue(c[0], value)
-		if d := time.Since(start); d > 5*time.Second {
+		took := func(v string) time.Duration {
+			start := time.Now()
+			maskHeaderValue(c[0], v)
+			return time.Since(start)
+		}
+		d := took(value)
+		// 부하가 큰 기계에서는 선형이어도 오래 걸릴 수 있다. 길이가 1/8 일 때와 견주어 선형(8배)인지 제곱(64배)인지 본다
+		if d > 5*time.Second && d > 24*took(value[:len(value)/8]) {
 			t.Errorf("%s: %q repeated to 1MB took %v", c[0], c[1], d)
 		} else {
 			t.Logf("%s: %q %v", c[0], c[1], d)
@@ -384,6 +439,66 @@ func TestAuditURLUsesTheSameRule(t *testing.T) {
 	}
 }
 
+// 호출자는 비밀 값처럼 생긴 호스트로 목적지를 기록에서 지울 수 없다. 실제로 부른 호스트가 Audit, SIEM, 텍스트 로그에 남는다.
+func TestAuditKeepsTargetHost(t *testing.T) {
+	withMask(t, "")
+	var got string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.Host }))
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	old := targetTransport
+	defer func() { targetTransport = old }()
+	targetTransport = old.Clone()
+	targetTransport.Proxy = http.ProxyURL(proxyURL)
+	for _, host := range []string{"eyJaaaaaaaa.x.y.other.example.com", "eyJaaaaaaaa.x.y.z.other.example.com:8080", "token=abc.example.com", "a;sid=abcd.example.com", "a&code=abcd.example.com", "bearer-abcd1234.example.com"} {
+		for _, user := range []string{"", "u:" + fakeSecret + "@"} {
+			r := maskCall(t, Request{Url: "http://" + user + host + "/a?token=" + fakeSecret, Method: "GET"}, "/")
+			r.response(t)
+			name := strings.TrimSuffix(host, ":8080")
+			a, _ := r.auditFields(t)
+			if got != host || a["host"] != name || a["url"] != "http://"+host+"/a?token=%2A%2A%2A" || siemFields(t, r.siem)["target"] != name {
+				t.Errorf("sent to %q\naudit %s\nsiem %s", got, r.audit, r.siem)
+			}
+			if !strings.Contains(r.logs, "to http://"+host+"/a?token=%2A%2A%2A") || strings.Contains(r.logs+r.audit+r.siem, fakeSecret) {
+				t.Errorf("logs %s", r.logs)
+			}
+		}
+	}
+	// 거부한 목적지도 같다
+	bannedDests = append(bannedDests, "eyJaaaaaaaa.x.y.banned.example.com")
+	defer func() { bannedDests = bannedDests[:len(bannedDests)-1] }()
+	r := maskCall(t, Request{Url: "https://eyJaaaaaaaa.x.y.banned.example.com/a", Method: "GET"}, "/")
+	if a, _ := r.auditFields(t); a["result"] != "denied_destination" || a["host"] != "eyJaaaaaaaa.x.y.banned.example.com" {
+		t.Errorf("audit %s", r.audit)
+	}
+}
+
+// 앞단 프록시가 CONNECT 를 거절하면 표준 문구나 상태 코드가 보인다. 표준이 아닌 문구는 내보내지 않는다.
+func TestProxyRefusal(t *testing.T) {
+	withMask(t, "")
+	for status, want := range map[string]string{"403 Forbidden": "Forbidden", "502 Bad Gateway": "Bad Gateway", "407 Proxy Authentication Required": "Proxy Authentication Required",
+		"403 Filtered " + fakeSecret: "proxy refused the connection: 403", "503 upstream down": "proxy refused the connection: 503"} {
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeRawStatus(w, status, "text/plain", "") }))
+		proxyURL, _ := url.Parse(proxy.URL)
+		old := targetTransport
+		targetTransport = old.Clone()
+		targetTransport.Proxy = http.ProxyURL(proxyURL)
+		r := maskCall(t, Request{Url: "https://a.example.com/x", Method: "GET"}, "/")
+		targetTransport = old
+		proxy.Close()
+		if m := r.errorMessage(t); !strings.HasSuffix(m, ": "+want) || strings.Contains(r.logs, fakeSecret) {
+			t.Errorf("%s: message %q, logs %s", status, m, r.logs)
+		}
+	}
+}
+
+func TestInvalidMethodError(t *testing.T) {
+	withMask(t, "")
+	if m := maskCall(t, Request{Url: "http://a.example.com/x", Method: "GE T"}, "/").errorMessage(t); !strings.HasSuffix(m, "invalid method") {
+		t.Errorf("message = %q", m)
+	}
+}
+
 // 깨진 HTTP 응답을 인용하는 오류는 아는 문구까지만 응답과 로그에 나간다.
 func TestBrokenResponseErrorHidesSecret(t *testing.T) {
 	withMask(t, "")
@@ -422,8 +537,8 @@ func TestUpstreamCause(t *testing.T) {
 	for _, m := range []string{"EOF", "unexpected EOF", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)", "stopped after 10 redirects",
 		`unsupported protocol scheme "ftp"`, "http: no Host in request URL", "http: server gave HTTP response to HTTPS client", "http: server closed idle connection",
 		"net/http: TLS handshake timeout", "net/http: HTTP/1.x transport connection broken: unexpected EOF", "net/http: timeout awaiting response headers", "net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)",
-		"net/http: server response headers exceeded 1048576 bytes; aborted", "read limit of 1048576 bytes exhausted", "Forbidden", "Bad Gateway",
-		`net/http: invalid header field value for "X-A"`, "stream error: stream ID 1; INTERNAL_ERROR", "tls: handshake failure", "missing ']' in host"} {
+		"net/http: server response headers exceeded 1048576 bytes; aborted", "read limit of 1048576 bytes exhausted", "proxy refused the connection: 403", "Forbidden", "Bad Gateway",
+		`net/http: invalid header field value for "X-A"`, "stream error: stream ID 1; INTERNAL_ERROR", "connection error: FLOW_CONTROL_ERROR", "tls: handshake failure", "missing ']' in host"} {
 		if got := upstreamCause(errors.New(m)).Error(); got != m {
 			t.Errorf("%q became %q", m, got)
 		}
@@ -442,7 +557,7 @@ func TestUpstreamCause(t *testing.T) {
 		}
 	}
 	for _, q := range []string{"failed to parse Location header", "malformed MIME header", "malformed HTTP response", "malformed HTTP status code", "malformed HTTP version",
-		"bad Content-Length", "multiple Content-Length headers", "unsupported transfer encoding", "malformed chunked encoding", "too many transfer encodings",
+		"bad Content-Length", "multiple Content-Length headers", "unsupported transfer encoding", "malformed chunked encoding", "too many transfer encodings", "response header list larger than advertised limit", "invalid method",
 		"invalid header field", "server sent GOAWAY", "http2: client connection lost", "missing Location header", "Client.Timeout exceeded", "invalid port", "invalid userinfo",
 		"invalid URL escape", "invalid character", "invalid control character in URL", "missing protocol scheme", "first path segment in URL cannot contain colon"} {
 		if got := upstreamCause(errors.New("x: " + q + " " + fakeSecret)).Error(); got != q {
@@ -480,6 +595,9 @@ func TestStandardLogFilter(t *testing.T) {
 	l := log.New(standardLogFilter{&buf}, "", 0)
 	l.Printf("Unsolicited response received on idle HTTP channel starting with %q; err=%v", "Set-Cookie: SID="+fakeSecret, nil)
 	l.Print("listening")
+	if _, ok := log.Writer().(standardLogFilter); !ok {
+		t.Errorf("setupLoggers did not install the filter: %T", log.Writer())
+	}
 	if got := buf.String(); got != "Unsolicited response received on idle HTTP channel\nlistening\n" {
 		t.Errorf("log = %q", got)
 	}

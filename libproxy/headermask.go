@@ -16,14 +16,17 @@ package libproxy
 // 값의 길이에 비례하는 시간만 쓴다. 대상이 보내는 헤더의 길이는 대상이 정하므로 재귀나 되돌아 읽기를 두지 않는다.
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -42,6 +45,13 @@ const (
 var targetTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxResponseHeaderBytes = maxResponseHeaderBytes
+	// 앞단 프록시가 표준이 아닌 문구로 CONNECT 를 거절하면 문구 대신 상태 코드를 알린다. 표준 문구는 Go 가 그대로 오류로 준다
+	t.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, r *http.Response) error {
+		if r.StatusCode == http.StatusOK || r.Status == strconv.Itoa(r.StatusCode)+" "+http.StatusText(r.StatusCode) {
+			return nil
+		}
+		return fmt.Errorf("proxy refused the connection: %d", r.StatusCode)
+	}
 	return t
 }()
 
@@ -52,6 +62,7 @@ type secretKind int
 const (
 	notSecret   secretKind = iota
 	secret                 // 1~3자리 숫자와 true · false 는 비밀 값이 아니다
+	secretList             // tokens 처럼 여럿을 뜻하는 이름. 숫자뿐인 값은 개수다
 	shortSecret            // OTP · 비밀번호 류. 짧은 숫자도 비밀 값이다
 )
 
@@ -59,22 +70,23 @@ var (
 	// 낱말에 이것이 들어 있으면 비밀 값이다(phpsessid, sessionid, cookies)
 	secretParts = []string{"secret", "credential", "session", "sessid", "jwt", "bearer", "cookie", "authorization", "csrf", "xsrf",
 		"samlresponse", "assertion", "verifier"}
-	shortSecretParts = []string{"passw", "passcode", "otp"}
+	shortSecretParts = []string{"passw", "passcode", "passphrase"}
 	// 앞에 이 낱말이 붙은 key 와 code 만 비밀 값이다. cache key, country code 와 섞이지 않게 한다
 	secretKeyOwners  = strings.Fields("api access auth subscription function functions private master shared signing encryption")
-	secretCodeOwners = strings.Fields("auth oob verification verify reset login device user activation confirmation recovery mfa sms")
+	secretCodeOwners = strings.Fields("auth oob verification verify reset login signin device user activation confirmation recovery mfa sms otp email invite exchange")
 
 	// 파라미터 이름 전체가 이것이면 비밀 값이다. 헤더에는 쓰지 않는다(X-Code: SUCCESS)
 	secretParamNames = wordSet("code sig key")
 	// 헤더(X- 는 뗀다)와 파라미터의 이름 전체가 이것이면 비밀 값이다
-	secretNames = wordSet("auth ticket authticket")
+	secretNames      = wordSet("auth ticket authticket")
+	shortSecretNames = wordSet("pwd pass pin")
 
 	// 이름의 마지막 낱말이 이것이면 값이 아니라 값에 관한 설명이다(token_type, X-Token-Expires-In, X-Session-Duration)
-	descriptiveWords = wordSet("type expires expire expiry expiration expired in at ttl timeout duration lifetime count limit remaining reset used usage length " +
-		"cost balance status valid active enabled disabled required supported policy consent algorithm alg method header param parameter name issued version age")
+	descriptiveWords = wordSet("type expires expire expiry expiration expired in at ttl timeout duration lifetime count limit remaining used usage length " +
+		"cost balance status valid active enabled disabled required supported policy consent algorithm alg method header param parameter issued version age domain path")
 	// token 과 함께 쓰이면 목록의 다음 쪽 표시다. 로그인 토큰임을 알리는 낱말(loginWords)이 함께 있으면 아니다
 	pagingWords = wordSet("page next prev previous continuation cursor sync nextpage")
-	loginWords  = wordSet("access auth refresh id login user")
+	loginWords  = wordSet("access auth refresh id login user api bot")
 	// tokens 와 함께 쓰이면 개수다(max_tokens, X-RateLimit-Remaining-Tokens)
 	quantityWords = wordSet("max min total limit remaining used usage count prompt completion input output reset ratelimit")
 )
@@ -113,10 +125,12 @@ func containsAny(s string, parts []string) bool {
 	return false
 }
 
+// hasOwned 는 joined 에 owners 의 낱말이 바로 앞에 붙은 noun 이 있는지 본다. api keyword 의 key 는 key 가 아니다.
 func hasOwned(joined string, owners []string, noun string) bool {
 	if !strings.Contains(joined, noun) {
 		return false
 	}
+	joined = strings.ReplaceAll(joined, "keyword", "")
 	for _, o := range owners {
 		if strings.Contains(joined, o+noun) {
 			return true
@@ -125,14 +139,24 @@ func hasOwned(joined string, owners []string, noun string) bool {
 	return false
 }
 
+// isDescriptive 는 이름이 비밀 값이 아니라 값에 관한 설명인지 본다. reset 과 name 은 password_reset, session_name 처럼
+// 비밀 값의 이름에도 쓰이므로 token 과 key 에 붙을 때만 설명이다.
+func isDescriptive(words []string) bool {
+	last := words[len(words)-1]
+	if last == "reset" || last == "name" {
+		return containsAny(strings.Join(words, ""), []string{"token", "key"})
+	}
+	return descriptiveWords[last]
+}
+
 // nameKind 는 헤더 이름, 주소의 파라미터 이름, 글에 든 이름에 함께 쓰는 규칙이다.
 func nameKind(words []string) secretKind {
-	if len(words) == 0 || descriptiveWords[words[len(words)-1]] {
+	if len(words) == 0 || isDescriptive(words) {
 		return notSecret
 	}
 	kind := notSecret
 	for _, w := range words {
-		if containsAny(w, shortSecretParts) || w == "pwd" {
+		if containsAny(w, shortSecretParts) || strings.HasSuffix(w, "otp") { // totp. footprint 는 아니다
 			return shortSecret
 		}
 		if containsAny(w, secretParts) || w == "sid" { // connect.sid
@@ -140,17 +164,17 @@ func nameKind(words []string) secretKind {
 		}
 	}
 	joined := strings.Join(words, "")
-	if hasOwned(joined, secretCodeOwners, "code") {
+	if shortSecretNames[joined] || hasOwned(joined, secretCodeOwners, "code") {
 		return shortSecret
 	}
-	if kind == secret || secretNames[joined] || hasOwned(joined, secretKeyOwners, "key") || isLoginToken(words) {
+	if kind == secret || secretNames[joined] || hasOwned(joined, secretKeyOwners, "key") {
 		return secret
 	}
-	return notSecret
+	return tokenKind(words)
 }
 
-// isLoginToken 은 이름에 token 이 있고 그것이 다음 쪽 표시나 개수가 아닌지 본다.
-func isLoginToken(words []string) bool {
+// tokenKind 는 이름에 token 이 있고 그것이 다음 쪽 표시나 개수가 아닌지 본다.
+func tokenKind(words []string) secretKind {
 	token, plural, paging, login, quantity := false, false, false, false, false
 	for _, w := range words {
 		if i := strings.Index(w, "token"); i >= 0 && !strings.HasPrefix(w[i:], "tokeni") { // tokenizer
@@ -162,16 +186,22 @@ func isLoginToken(words []string) bool {
 		login = login || loginWords[w]
 		quantity = quantity || quantityWords[w]
 	}
-	return token && (login || (!paging && !(plural && quantity)))
+	switch {
+	case !token, !login && (paging || plural && quantity):
+		return notSecret
+	case plural:
+		return secretList
+	}
+	return secret
 }
 
 func secretHeaderKind(words []string) secretKind {
+	// CORS 헤더(Access-Control-Allow-... )는 헤더 이름의 목록이나 true 를 싣는다
+	if len(words) > 2 && words[0] == "access" && words[1] == "control" && (words[2] == "allow" || words[2] == "expose") {
+		return notSecret
+	}
 	if len(words) > 1 && words[0] == "x" {
 		words = words[1:]
-	}
-	// CORS 헤더는 헤더 이름의 목록이나 true 를 싣는다
-	if len(words) > 1 && words[0] == "access" && words[1] == "control" {
-		return notSecret
 	}
 	return nameKind(words)
 }
@@ -186,7 +216,7 @@ func secretParamKind(name string) secretKind {
 	if kind := nameKind(words); kind != notSecret {
 		return kind
 	}
-	if len(words) == 0 || descriptiveWords[words[len(words)-1]] {
+	if len(words) == 0 || isDescriptive(words) {
 		return notSecret
 	}
 	// 주소의 서명은 그 주소를 쓸 권한이다. 응답 헤더의 서명은 검증용이라 두므로 파라미터에서만 본다
@@ -203,8 +233,9 @@ func isSecretValue(kind secretKind, value string) bool {
 		return false
 	}
 	value = strings.Trim(value, " \t\"'\\")
-	if len(value) > 5 {
-		return true
+	digits := strings.Trim(value, "0123456789") == ""
+	if kind == secretList && digits {
+		return false
 	}
 	switch strings.ToLower(value) {
 	case "", "true", "false", "null":
@@ -213,7 +244,7 @@ func isSecretValue(kind secretKind, value string) bool {
 	if kind == shortSecret || len(value) > 3 {
 		return true
 	}
-	return strings.Trim(value, "0123456789") != ""
+	return !digits
 }
 
 // ---- 헤더
@@ -234,6 +265,8 @@ func maskHeaderValue(name, value string) string {
 	// X-Set-Cookie 처럼 앞에 다른 낱말이 붙거나 "Set Cookie" 로 잘못 온 이름도 쿠키로 본다
 	joined := strings.TrimSuffix(strings.Join(words, ""), "2")
 	switch {
+	case strings.HasSuffix(joined, "cookie") && joined != "cookie" && joined != "setcookie" && !isSecretValue(secret, value):
+		return value // X-No-Cookie: true
 	case strings.HasSuffix(joined, "setcookie"):
 		return maskSetCookie(value)
 	case strings.HasSuffix(joined, "cookie"):
@@ -268,7 +301,7 @@ var (
 	cookieFlag = regexp.MustCompile(`^\s*$`)
 	// 속성마다 값의 꼴. 꼴이 다르면 쿠키 값의 일부이거나 비밀 값을 품은 주소일 수 있어 가린다
 	cookieAttributes = map[string]*regexp.Regexp{
-		"httponly": cookieFlag, "secure": cookieFlag, "partitioned": cookieFlag, "discard": cookieFlag,
+		"httponly": cookieFlag, "secure": cookieFlag, "partitioned": cookieFlag, "discard": cookieFlag, "sameparty": cookieFlag,
 		"expires":  cookieExpires,
 		"path":     regexp.MustCompile(`^\s*(?:"?/[^?#="]*"?)?\s*$`),
 		"domain":   regexp.MustCompile(`(?i)^\s*(?:\.?localhost|\.?[a-z0-9_-]+(?:\.[a-z0-9_-]+)+|\[[0-9a-f:.]+\])?\s*$`),
@@ -375,6 +408,16 @@ func maskSecretText(s string, isURL bool) string {
 	if !strings.ContainsAny(s, "=@%:. ") {
 		return s
 	}
+	if isURL {
+		// 호스트와 포트는 규칙에 넣지 않는다. 호스트가 JWT 꼴이거나 token= 을 품어도 어디를 가리키는 주소인지는 남아야 한다
+		if scheme, start, end := hostRange(s); start < end {
+			userinfo := ""
+			if scheme < start {
+				userinfo = headerMask + "@"
+			}
+			return s[:scheme] + userinfo + s[start:end] + maskSecretText(s[end:], true)
+		}
+	}
 	spans := secretSpans(s, isURL)
 	// 인코딩을 한 겹씩 풀어 보며, 찾은 구간을 원래 위치로 옮긴다. pos[i] 는 풀어낸 글의 i 번째 글자가 s 에서 시작하는 자리다
 	level, pos := s, []int(nil)
@@ -396,6 +439,28 @@ func maskSecretText(s string, isURL bool) string {
 		}
 	}
 	return replaceSpans(s, spans)
+}
+
+var urlStart = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//`)
+
+// hostRange 는 주소 s 에서 호스트와 포트가 있는 자리 [start, end) 와, 스킴이 끝나는 자리다. scheme 과 start 사이는 userinfo 다.
+// 호스트가 없으면 start 와 end 가 같다.
+func hostRange(s string) (scheme, start, end int) {
+	scheme = len(urlStart.FindString(s))
+	if scheme == 0 {
+		return 0, 0, 0
+	}
+	end = len(s)
+	if i := strings.IndexAny(s[scheme:], "/?#"); i >= 0 {
+		end = scheme + i
+	}
+	if at := strings.LastIndexByte(s[scheme:end], '@'); at >= 0 {
+		return scheme, scheme + at + 1, end
+	}
+	if hasBadPort(s[scheme:end]) && strings.Contains(s[end:], "@") {
+		return 0, 0, 0 // user:a/b@host 의 앞부분은 비밀번호다. 이런 주소는 해석되지 않아 부르지도 않는다
+	}
+	return scheme, scheme, end
 }
 
 func replaceSpans(s string, spans []span) string {
@@ -503,7 +568,7 @@ func secretSpans(s string, isURL bool) []span {
 		spans = append(spans, bearerSpans(s)...)
 	}
 	if strings.Contains(lower, "token") {
-		spans = append(spans, tokenSpans(s)...)
+		spans = append(spans, tokenSpans(s, isURL)...)
 	}
 	if strings.Contains(s, "//") && strings.Contains(s, "@") {
 		spans = append(spans, userinfoSpans(s)...)
@@ -539,8 +604,15 @@ func closesQuote(s string, start, end int) bool {
 }
 
 // tokenSpans 는 글에 든 token=값 과 "token":"값" 의 값이다.
-func tokenSpans(s string) []span {
+func tokenSpans(s string, isURL bool) []span {
 	var spans []span
+	// 주소의 경로에서는 값이 / 에서 끝난다. 뒤의 경로까지 가리면 무엇을 불렀는지 남지 않는다
+	pathEnd := 0
+	if isURL {
+		if pathEnd = strings.IndexAny(s, "?#"); pathEnd < 0 {
+			pathEnd = len(s)
+		}
+	}
 	done := 0
 	for _, m := range tokenInText.FindAllStringSubmatchIndex(s, -1) {
 		if m[0] < done {
@@ -551,6 +623,11 @@ func tokenSpans(s string) []span {
 			continue
 		}
 		end := textValueEnd(s, m[1])
+		if m[1] < pathEnd {
+			if i := strings.IndexByte(s[m[1]:end], '/'); i >= 0 {
+				end = m[1] + i
+			}
+		}
 		if isSecretValue(kind, s[m[1]:end]) {
 			spans = append(spans, valueSpan(s, m[1], end))
 		}
@@ -652,7 +729,9 @@ func paramSpans(s string, isURL bool) []span {
 		switch c := s[i]; {
 		case c == '?' || c == '#':
 			inQuery = true
-		case c == '&' || c == ';' || c == '=' && inQuery:
+		case c == '&':
+			inQuery = true // 폼처럼 실린 값(expires=1&session=...)
+		case c == ';' || c == '=' && inQuery:
 		default:
 			if isEnd(c) {
 				inQuery = false
@@ -660,7 +739,6 @@ func paramSpans(s string, isURL bool) []span {
 			i++
 			continue
 		}
-		delim := s[i]
 		nameEnd := i + 1
 		for nameEnd < len(s) && !isEnd(s[nameEnd]) && !strings.ContainsRune("=?&#;", rune(s[nameEnd])) {
 			nameEnd++
@@ -674,7 +752,7 @@ func paramSpans(s string, isURL bool) []span {
 		}
 		name := s[i+1 : nameEnd]
 		var kind secretKind
-		if inQuery || delim == '&' {
+		if inQuery {
 			kind = secretParamKind(name)
 		} else {
 			// 경로와 헤더의 ; 파라미터. code 나 key 같은 짧은 이름은 여기서는 평범한 이름이다
@@ -732,14 +810,16 @@ var (
 		`net/http: request canceled[a-z ]*(?: \(Client\.Timeout[A-Za-z ]*\))?`,
 		`net/http: server response headers exceeded \d+ bytes; aborted`,
 		`net/http: invalid header field (?:value for )?"[A-Za-z0-9_-]{1,64}"`,
+		`proxy refused the connection: \d{3}`,
 		`read limit of \d+ bytes exhausted`,
+		`connection error: [A-Z_0-9]+`,
 		`stream error: stream ID \d+; [A-Z_0-9]+`,
 		`missing '\]' in host`,
 	}, "|") + `)$`)
 	// 뒤에 받은 글을 인용하는 원인. 이 문구까지만 내보낸다
 	quotingCauses = []string{"failed to parse Location header", "malformed MIME header", "malformed HTTP response", "malformed HTTP status code",
 		"malformed HTTP version", "bad Content-Length", "multiple Content-Length headers", "unsupported transfer encoding", "malformed chunked encoding",
-		"too many transfer encodings", "invalid header field", "server sent GOAWAY", "http2: client connection lost", "missing Location header", "Client.Timeout exceeded",
+		"too many transfer encodings", "invalid header field", "server sent GOAWAY", "response header list larger than advertised limit", "invalid method", "http2: client connection lost", "missing Location header", "Client.Timeout exceeded",
 		"invalid port", "invalid userinfo", "invalid URL escape", "invalid character", "invalid control character in URL", "missing protocol scheme",
 		"first path segment in URL cannot contain colon"}
 	errUnknownCause = errors.New("connection or protocol error")
@@ -769,6 +849,10 @@ func upstreamCause(err error) error {
 	const broken = "net/http: HTTP/1.x transport connection broken: "
 	if strings.HasPrefix(cause, broken) {
 		return errors.New(broken + upstreamCause(errors.New(cause[len(broken):])).Error())
+	}
+	if cause == "connection error: PROTOCOL_ERROR" {
+		// HTTP/2 는 헤더가 상한을 크게 넘으면 이렇게만 알린다
+		return fmt.Errorf("%s (the response headers may exceed %d bytes)", cause, maxResponseHeaderBytes)
 	}
 	if safeCause.MatchString(cause) {
 		return err
