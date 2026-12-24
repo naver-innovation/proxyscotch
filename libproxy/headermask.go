@@ -13,7 +13,9 @@ package libproxy
 //   - 토큰의 종류 · 만료 · 개수를 알리는 이름과 다음 쪽 표시(page_token)는 가리지 않는다.
 //   - 대상에 닿지 못했을 때의 오류 문구와 서버 로그의 주소(maskAuditURL)도 같은 규칙을 쓴다. 오류의 원인은 아는 문구만 내보낸다(upstreamCause).
 //
-// 값의 길이에 비례하는 시간만 쓴다. 대상이 보내는 헤더의 길이는 대상이 정하므로 재귀나 되돌아 읽기를 두지 않는다.
+// 헤더와 주소의 길이는 남이 정한다. 그래서 두 가지를 지킨다.
+//   - 값의 길이에 비례하는 시간만 쓴다. 재귀나 되돌아 읽기를 두지 않는다. TestMaskTimeIsLinear 가 규칙이 보는 조각을 이어 만든 입력으로 확인한다.
+//   - maxMaskBytes 를 넘는 값은 자세히 읽지 않고 통째로 가린다. 주소는 호스트만 남긴다(cutLongURL).
 
 import (
 	"context"
@@ -26,7 +28,6 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 )
@@ -35,6 +36,12 @@ const (
 	headerMask = "***"
 	// 대상이 보내는 응답 헤더 전체의 상한. Go 의 기본값은 10MB 다. 브라우저와 curl 의 상한(수백 KB)보다 커서 보통의 응답은 걸리지 않는다
 	maxResponseHeaderBytes = 1 << 20
+	// 자세히 읽는 값 하나의 상한. 브라우저는 쿠키 하나를 4KB 까지만 받고, 흔한 서버와 클라이언트는 헤더 전체를 8~16KB 까지만 받는다
+	maxMaskBytes = 16 << 10
+	// 인증 전에 기록하는 주소의 상한. 누구나 보낼 수 있으므로 더 짧다. 브라우저와 서버가 두루 받는 주소의 길이가 2KB 쯤이다
+	maxUnauthenticatedURLBytes = 2 << 10
+	// 긴 주소에서 남기는 호스트와 포트의 상한. DNS 이름은 253자까지다
+	maxHostBytes = 300
 	// % 인코딩을 푸는 겹 수. 그보다 깊으면 안을 볼 수 없으므로 통째로 가린다
 	maxDecodeDepth = 5
 	// 풀어낸 공백을 나타내는 글자. 진짜 공백은 글에 든 주소의 끝이지만, 인코딩한 공백은 값의 일부다
@@ -45,12 +52,13 @@ const (
 var targetTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxResponseHeaderBytes = maxResponseHeaderBytes
-	// 앞단 프록시가 표준이 아닌 문구로 CONNECT 를 거절하면 문구 대신 상태 코드를 알린다. 표준 문구는 Go 가 그대로 오류로 준다
+	// 앞단 프록시가 CONNECT 에 200 이 아닌 답을 하면 Go 는 프록시가 보낸 문구만 오류로 준다. 대상의 답으로 읽히지 않게 누가 답했는지와
+	// 상태 코드를 알리고, 프록시가 보낸 문구는 싣지 않는다
 	t.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, r *http.Response) error {
-		if r.StatusCode == http.StatusOK || r.Status == strconv.Itoa(r.StatusCode)+" "+http.StatusText(r.StatusCode) {
+		if r.StatusCode == http.StatusOK {
 			return nil
 		}
-		return fmt.Errorf("proxy refused the connection: %d", r.StatusCode)
+		return fmt.Errorf("proxy answered %d to CONNECT", r.StatusCode)
 	}
 	return t
 }()
@@ -62,7 +70,7 @@ type secretKind int
 const (
 	notSecret   secretKind = iota
 	secret                 // 1~3자리 숫자와 true · false 는 비밀 값이 아니다
-	secretList             // tokens 처럼 여럿을 뜻하는 이름. 숫자뿐인 값은 개수다
+	secretList             // tokens 처럼 여럿을 뜻하는 이름. 로그인을 뜻하는 낱말이 없으면 숫자뿐인 값은 개수다
 	shortSecret            // OTP · 비밀번호 류. 짧은 숫자도 비밀 값이다
 )
 
@@ -73,7 +81,7 @@ var (
 	shortSecretParts = []string{"passw", "passcode", "passphrase"}
 	// 앞에 이 낱말이 붙은 key 와 code 만 비밀 값이다. cache key, country code 와 섞이지 않게 한다
 	secretKeyOwners  = strings.Fields("api access auth subscription function functions private master shared signing encryption")
-	secretCodeOwners = strings.Fields("auth oob verification verify reset login signin device user activation confirmation recovery mfa sms otp email invite exchange")
+	secretCodeOwners = strings.Fields("auth oob verification verify reset login signin device user activation confirmation recovery mfa sms email invite exchange")
 
 	// 파라미터 이름 전체가 이것이면 비밀 값이다. 헤더에는 쓰지 않는다(X-Code: SUCCESS)
 	secretParamNames = wordSet("code sig key")
@@ -156,7 +164,7 @@ func nameKind(words []string) secretKind {
 	}
 	kind := notSecret
 	for _, w := range words {
-		if containsAny(w, shortSecretParts) || strings.HasSuffix(w, "otp") { // totp. footprint 는 아니다
+		if containsAny(w, shortSecretParts) || strings.HasPrefix(w, "otp") || strings.HasSuffix(w, "otp") { // otp1, totp. footprint 는 아니다
 			return shortSecret
 		}
 		if containsAny(w, secretParts) || w == "sid" { // connect.sid
@@ -189,7 +197,7 @@ func tokenKind(words []string) secretKind {
 	switch {
 	case !token, !login && (paging || plural && quantity):
 		return notSecret
-	case plural:
+	case plural && (!login || quantity): // tokens=1500, X-User-Total-Tokens. X-Auth-Tokens 는 숫자여도 토큰이다
 		return secretList
 	}
 	return secret
@@ -264,6 +272,10 @@ func maskHeaderValue(name, value string) string {
 	words := nameWords(name)
 	// X-Set-Cookie 처럼 앞에 다른 낱말이 붙거나 "Set Cookie" 로 잘못 온 이름도 쿠키로 본다
 	joined := strings.TrimSuffix(strings.Join(words, ""), "2")
+	isURL := joined == "location" || joined == "contentlocation"
+	if len(value) > maxMaskBytes && !isURL {
+		return headerMask
+	}
 	switch {
 	case strings.HasSuffix(joined, "cookie") && joined != "cookie" && joined != "setcookie" && !isSecretValue(secret, value):
 		return value // X-No-Cookie: true
@@ -281,7 +293,7 @@ func maskHeaderValue(name, value string) string {
 	if isSecretValue(secretHeaderKind(words), value) {
 		return authScheme.FindString(value) + headerMask
 	}
-	return maskSecretText(value, joined == "location" || joined == "contentlocation")
+	return maskSecretText(value, isURL)
 }
 
 // ---- 쿠키
@@ -403,11 +415,43 @@ var (
 )
 
 // maskSecretText 는 글이나 주소에서 비밀 값만 *** 로 바꾼다. 나머지는 바이트까지 그대로다.
-// isURL 은 s 전체가 주소 하나라는 뜻이다. 그때는 공백과 따옴표도 값의 일부로 본다.
+// isURL 은 s 전체가 주소 하나라는 뜻이다. 그때는 공백과 따옴표도 값의 일부로 본다. maxMaskBytes 를 넘으면 통째로 가린다(주소는 호스트만 남긴다).
 func maskSecretText(s string, isURL bool) string {
+	if len(s) > maxMaskBytes {
+		if !isURL {
+			return headerMask
+		}
+		s = cutLongURL(s, maxMaskBytes)
+	}
+	return maskText(s, isURL)
+}
+
+// cutLongURL 은 limit 보다 긴 주소에서 스킴과 호스트만 남기고 나머지를 *** 로 바꾼다. 호스트를 알 수 없으면 전체가 *** 다.
+func cutLongURL(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	scheme, start, end := hostRange(s)
+	if start == end || scheme > maxHostBytes {
+		return headerMask
+	}
+	userinfo := ""
+	if scheme < start {
+		userinfo = headerMask + "@"
+	}
+	host := s[start:end]
+	if len(host) > maxHostBytes {
+		host = host[:maxHostBytes] + headerMask
+	}
+	return s[:scheme] + userinfo + host + "/" + headerMask
+}
+
+// maskText 는 길이를 보지 않는 maskSecretText 다.
+func maskText(s string, isURL bool) string {
 	if !strings.ContainsAny(s, "=@%:. ") {
 		return s
 	}
+	origin := ""
 	if isURL {
 		// 호스트와 포트는 규칙에 넣지 않는다. 호스트가 JWT 꼴이거나 token= 을 품어도 어디를 가리키는 주소인지는 남아야 한다
 		if scheme, start, end := hostRange(s); start < end {
@@ -415,7 +459,7 @@ func maskSecretText(s string, isURL bool) string {
 			if scheme < start {
 				userinfo = headerMask + "@"
 			}
-			return s[:scheme] + userinfo + s[start:end] + maskSecretText(s[end:], true)
+			origin, s = s[:scheme]+userinfo+s[start:end], s[end:]
 		}
 	}
 	spans := secretSpans(s, isURL)
@@ -438,7 +482,7 @@ func maskSecretText(s string, isURL bool) string {
 			break
 		}
 	}
-	return replaceSpans(s, spans)
+	return origin + replaceSpans(s, spans)
 }
 
 var urlStart = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//`)
@@ -613,7 +657,7 @@ func tokenSpans(s string, isURL bool) []span {
 			pathEnd = len(s)
 		}
 	}
-	done := 0
+	done, slash := 0, -1 // slash 는 값의 시작 뒤에 처음 나오는 / 다. 앞으로만 옮긴다
 	for _, m := range tokenInText.FindAllStringSubmatchIndex(s, -1) {
 		if m[0] < done {
 			continue
@@ -622,12 +666,18 @@ func tokenSpans(s string, isURL bool) []span {
 		if kind == notSecret {
 			continue
 		}
-		end := textValueEnd(s, m[1])
+		text := s
 		if m[1] < pathEnd {
-			if i := strings.IndexByte(s[m[1]:end], '/'); i >= 0 {
-				end = m[1] + i
+			if slash < m[1] {
+				if slash = strings.IndexByte(s[m[1]:], '/'); slash >= 0 {
+					slash += m[1]
+				} else {
+					slash = len(s)
+				}
 			}
+			text = s[:slash] // 값의 끝을 / 너머에서 찾지 않는다. 찾고 나서 줄이면 token= 마다 남은 전체를 다시 읽는다
 		}
+		end := textValueEnd(text, m[1])
 		if isSecretValue(kind, s[m[1]:end]) {
 			spans = append(spans, valueSpan(s, m[1], end))
 		}
@@ -810,10 +860,10 @@ var (
 		`net/http: request canceled[a-z ]*(?: \(Client\.Timeout[A-Za-z ]*\))?`,
 		`net/http: server response headers exceeded \d+ bytes; aborted`,
 		`net/http: invalid header field (?:value for )?"[A-Za-z0-9_-]{1,64}"`,
-		`proxy refused the connection: \d{3}`,
+		`proxy answered \d{3} to CONNECT`,
 		`read limit of \d+ bytes exhausted`,
 		`connection error: [A-Z_0-9]+`,
-		`stream error: stream ID \d+; [A-Z_0-9]+`,
+		`stream error: stream ID \d+; [A-Z_0-9]+(?:; received from peer)?`,
 		`missing '\]' in host`,
 	}, "|") + `)$`)
 	// 뒤에 받은 글을 인용하는 원인. 이 문구까지만 내보낸다
@@ -851,17 +901,11 @@ func upstreamCause(err error) error {
 		return errors.New(broken + upstreamCause(errors.New(cause[len(broken):])).Error())
 	}
 	if cause == "connection error: PROTOCOL_ERROR" {
-		// HTTP/2 는 헤더가 상한을 크게 넘으면 이렇게만 알린다
-		return fmt.Errorf("%s (the response headers may exceed %d bytes)", cause, maxResponseHeaderBytes)
+		// HTTP/2 는 헤더가 상한을 크게 넘으면 이렇게만 알린다. 깨진 frame 에서도 같은 오류가 난다
+		return fmt.Errorf("%s (for example, response headers over %d bytes)", cause, maxResponseHeaderBytes)
 	}
 	if safeCause.MatchString(cause) {
 		return err
-	}
-	// 앞단 프록시가 CONNECT 를 거절하면 원인은 상태 문구다(Forbidden)
-	for code := 400; code < 600; code++ {
-		if text := http.StatusText(code); text != "" && cause == text {
-			return err
-		}
 	}
 	for _, q := range quotingCauses {
 		if strings.Contains(cause, q) {

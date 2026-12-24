@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
 const (
@@ -48,7 +47,7 @@ func TestResponseHeaderLimitHTTP2(t *testing.T) {
 		want        string
 	}{
 		{400, 3 << 10, "response header list larger than advertised limit"}, // 되풀이되는 헤더라 압축된 크기는 작다
-		{40, 64 << 10, "(the response headers may exceed 1048576 bytes)"},
+		{40, 64 << 10, "(for example, response headers over 1048576 bytes)"},
 	} {
 		count, size = c.count, c.size
 		if m := maskCall(t, Request{Url: target.URL + "/x", Method: "GET"}, "/").errorMessage(t); !strings.Contains(m, c.want) {
@@ -211,6 +210,8 @@ func TestMaskShortValues(t *testing.T) {
 		{"x-otp", "123", "***"},
 		{"x-otp", "true", "true"},
 		{"x-auth-tokens", "a14998", "***"},
+		{"x-auth-tokens", "123456789012", "***"}, {"x-refresh-tokens", "9876543210", "***"}, {"x-access-tokens", "9876543210", "***"},
+		{"location", "/a?otp1=123456&otps=123456&otpvalue=123456&footprint=123456", "/a?otp1=***&otps=***&otpvalue=***&footprint=123456"},
 		{"cookie", "1", "***"},
 		{"location", "/v?otp=123&pwd=123&passcode=123&password=123&reset_code=123", "/v?otp=***&pwd=***&passcode=***&password=***&reset_code=***"},
 	})
@@ -306,39 +307,11 @@ func TestMaskText(t *testing.T) {
 	})
 }
 
-// 헤더의 길이는 대상이 정한다. 상한(1MB)까지 채운 값도 길이에 비례하는 시간에 끝나야 한다.
-func TestMaskLongValuesInLinearTime(t *testing.T) {
-	for _, c := range [][2]string{
-		{"set-cookie", "a=1;,"}, {"set-cookie", "sid=abcdefgh; Path=/; HttpOnly, "}, {"set-cookie", "a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT, "},
-		{"set-cookie", ";"}, {"set-cookie", ","}, {"set-cookie", "; Path=/"}, {"cookie", "a=1;"},
-		{"x-a", "token="}, {"x-a", "token"}, {"x-a", `"token":[`}, {"x-a", "page_token="}, {"x-a", "bearer "}, {"x-a", "a?token=\""},
-		{"location", "//u:a/"}, {"location", "=//u:a@"}, {"location", "//"}, {"location", "?a=1&"}, {"location", "?a="}, {"location", ";a=1"}, {"location", "?="},
-		{"location", "%25"}, {"location", "%"}, {"location", "%3Fcode%3D"}, {"location", "eyJ"}, {"location", "eyJaaaaaaaa."},
-	} {
-		value := strings.Repeat(c[1], maxResponseHeaderBytes/len(c[1]))
-		if strings.HasPrefix(c[1], "%25") {
-			value = "%" + strings.Repeat("25", maxResponseHeaderBytes/2)
-		}
-		took := func(v string) time.Duration {
-			start := time.Now()
-			maskHeaderValue(c[0], v)
-			return time.Since(start)
-		}
-		d := took(value)
-		// 부하가 큰 기계에서는 선형이어도 오래 걸릴 수 있다. 길이가 1/8 일 때와 견주어 선형(8배)인지 제곱(64배)인지 본다
-		if d > 5*time.Second && d > 24*took(value[:len(value)/8]) {
-			t.Errorf("%s: %q repeated to 1MB took %v", c[0], c[1], d)
-		} else {
-			t.Logf("%s: %q %v", c[0], c[1], d)
-		}
-	}
-}
-
 // 응답 헤더가 상한을 넘으면 읽다 말고 오류로 끝낸다. 상한 아래는 받는다.
 func TestResponseHeaderLimit(t *testing.T) {
 	withMask(t, "")
 	ok := newFakeMaskTarget(t, http.StatusOK, http.Header{"Set-Cookie": {"a=" + strings.Repeat("x", 512<<10)}}, "ok")
-	if h := maskCall(t, Request{Url: ok.URL + "/x", Method: "GET"}, "/").response(t).Headers["set-cookie"]; h != "a=***" {
+	if h := maskCall(t, Request{Url: ok.URL + "/x", Method: "GET"}, "/").response(t).Headers["set-cookie"]; h != "***" {
 		t.Errorf("set-cookie = %.40q", h)
 	}
 	big := newFakeMaskTarget(t, http.StatusOK, http.Header{"Set-Cookie": {"a=" + strings.Repeat("x", 2<<20)}}, "ok")
@@ -428,7 +401,7 @@ func TestAuditURLUsesTheSameRule(t *testing.T) {
 		"http://u:p@a.example.com/%zz?a=1":   "http://***@a.example.com/%zz",
 		"http://u:a/" + fakeSecret + "@h/?a": "http://h/?a=",
 	} {
-		if got, _ := maskAuditURL(in); got != want {
+		if got, _ := maskAuditURL(in, maxMaskBytes); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
 		}
 	}
@@ -476,8 +449,8 @@ func TestAuditKeepsTargetHost(t *testing.T) {
 // 앞단 프록시가 CONNECT 를 거절하면 표준 문구나 상태 코드가 보인다. 표준이 아닌 문구는 내보내지 않는다.
 func TestProxyRefusal(t *testing.T) {
 	withMask(t, "")
-	for status, want := range map[string]string{"403 Forbidden": "Forbidden", "502 Bad Gateway": "Bad Gateway", "407 Proxy Authentication Required": "Proxy Authentication Required",
-		"403 Filtered " + fakeSecret: "proxy refused the connection: 403", "503 upstream down": "proxy refused the connection: 503"} {
+	for status, want := range map[string]string{"403 Forbidden": "403", "502 Bad Gateway": "502", "504 Gateway Time-out": "504", "407 Proxy Authentication Required": "407",
+		"403 Filtered " + fakeSecret: "403", "503 upstream down": "503", "201 Created": "201", "302 Found": "302"} {
 		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeRawStatus(w, status, "text/plain", "") }))
 		proxyURL, _ := url.Parse(proxy.URL)
 		old := targetTransport
@@ -486,7 +459,7 @@ func TestProxyRefusal(t *testing.T) {
 		r := maskCall(t, Request{Url: "https://a.example.com/x", Method: "GET"}, "/")
 		targetTransport = old
 		proxy.Close()
-		if m := r.errorMessage(t); !strings.HasSuffix(m, ": "+want) || strings.Contains(r.logs, fakeSecret) {
+		if m := r.errorMessage(t); !strings.HasSuffix(m, ": proxy answered "+want+" to CONNECT") || strings.Contains(r.logs, fakeSecret) {
 			t.Errorf("%s: message %q, logs %s", status, m, r.logs)
 		}
 	}
@@ -537,8 +510,8 @@ func TestUpstreamCause(t *testing.T) {
 	for _, m := range []string{"EOF", "unexpected EOF", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)", "stopped after 10 redirects",
 		`unsupported protocol scheme "ftp"`, "http: no Host in request URL", "http: server gave HTTP response to HTTPS client", "http: server closed idle connection",
 		"net/http: TLS handshake timeout", "net/http: HTTP/1.x transport connection broken: unexpected EOF", "net/http: timeout awaiting response headers", "net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)",
-		"net/http: server response headers exceeded 1048576 bytes; aborted", "read limit of 1048576 bytes exhausted", "proxy refused the connection: 403", "Forbidden", "Bad Gateway",
-		`net/http: invalid header field value for "X-A"`, "stream error: stream ID 1; INTERNAL_ERROR", "connection error: FLOW_CONTROL_ERROR", "tls: handshake failure", "missing ']' in host"} {
+		"net/http: server response headers exceeded 1048576 bytes; aborted", "read limit of 1048576 bytes exhausted", "proxy answered 403 to CONNECT",
+		`net/http: invalid header field value for "X-A"`, "stream error: stream ID 1; INTERNAL_ERROR", "stream error: stream ID 3; INTERNAL_ERROR; received from peer", "connection error: FLOW_CONTROL_ERROR", "tls: handshake failure", "missing ']' in host"} {
 		if got := upstreamCause(errors.New(m)).Error(); got != m {
 			t.Errorf("%q became %q", m, got)
 		}
@@ -600,5 +573,61 @@ func TestStandardLogFilter(t *testing.T) {
 	}
 	if got := buf.String(); got != "Unsolicited response received on idle HTTP channel\nlistening\n" {
 		t.Errorf("log = %q", got)
+	}
+}
+
+// 상한을 넘는 값은 자세히 읽지 않는다. 주소는 스킴과 호스트만 남는다.
+func TestMaskLongValues(t *testing.T) {
+	const s = fakeSecret
+	pad := strings.Repeat("a", maxMaskBytes)
+	fits := "https://h.example.com/" + pad[:maxMaskBytes-len("https://h.example.com/")]
+	checkMask(t, [][3]string{
+		{"location", fits, fits},
+		{"location", "/token=" + s + "/a/token=" + s + "/b?u=/token=" + s, "/token=***/a/token=***/b?u=/token=***"},
+		{"location", fits + "a", "https://h.example.com/***"},
+		{"location", "https://u:" + s + "@h.example.com:8443?a=" + pad, "https://***@h.example.com:8443/***"},
+		{"location", "//h.example.com#" + pad, "//h.example.com/***"},
+		{"location", "/cb?" + s + pad, "***"},
+		{"location", "https://" + pad + "/x", "https://" + pad[:maxHostBytes] + "***/***"},
+		{"location", pad + "://h.example.com/x", "***"},
+		{"x-a", pad, pad}, {"x-a", pad + "a", "***"}, {"etag", pad + "a", "***"},
+		{"set-cookie", "a=" + pad[2:], "a=***"}, {"set-cookie", "a=" + pad, "***"},
+	})
+	if got := cutLongURL(fits, len(fits)); got != fits {
+		t.Errorf("url at the limit = %.60q", got)
+	}
+	if got := maskSecretText(pad+" "+s, false); got != "***" {
+		t.Errorf("text = %.60q", got)
+	}
+}
+
+// 감사 기록과 텍스트 로그는 긴 주소에서도 어디를 불렀는지 남긴다. 인증 전에는 더 짧게 읽는다.
+func TestAuditLongURL(t *testing.T) {
+	withMask(t, "")
+	old := accessToken
+	accessToken = "right"
+	defer func() { accessToken = old }()
+	target := newFakeMaskTarget(t, http.StatusOK, nil, "ok")
+	for _, c := range []struct {
+		token         string
+		n             int
+		proxying, all bool // 인증 전의 줄과 Audit 줄에 주소 전체가 남는지
+	}{{"wrong", 1000, true, true}, {"wrong", maxUnauthenticatedURLBytes, false, false}, {"right", 1000, true, true},
+		{"right", maxUnauthenticatedURLBytes, false, true}, {"right", maxMaskBytes, false, false}} {
+		full := target.URL + "/" + strings.Repeat("p", c.n)
+		want := func(whole bool) string {
+			if whole {
+				return full
+			}
+			return target.URL + "/***"
+		}
+		r := maskCall(t, Request{Url: full, Method: "GET", AccessToken: c.token}, "/")
+		a, _ := r.auditFields(t)
+		if a["host"] != "127.0.0.1" || a["url"] != want(c.all) || siemFields(t, r.siem)["target"] != "127.0.0.1" {
+			t.Errorf("%s %d: audit %.300s", c.token, c.n, r.audit)
+		}
+		if !strings.Contains(r.logs, "Proxying GET request from 192.0.2.1:1234 to "+want(c.proxying)+"\n") {
+			t.Errorf("%s %d: logs %.600s", c.token, c.n, r.logs)
+		}
 	}
 }

@@ -538,7 +538,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 	}
 
 	// Log the proxied request details with sanitized input
-	InfoLogger.Printf("Proxying %s request from %s to %s", sanitizeLogInput(requestData.Method), clientIP, logURL(requestData.Url))
+	InfoLogger.Printf("Proxying %s request from %s to %s", sanitizeLogInput(requestData.Method), clientIP, logURLUpTo(requestData.Url, maxUnauthenticatedURLBytes)) // [wasl] 인증 전이라 짧게
 	audit.method, audit.target = requestData.Method, requestData.Url
 	audit.maskProfile = maskAuditProfile(requestData.Mask) // [wasl] (mask.go)
 
@@ -564,6 +564,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 		}
 		return
 	}
+	audit.authenticated = true
 
 	// [wasl] 응답 본문을 가릴 프로필을 정한다(기본 프로필이 있으면 모든 호출). 받을 수 없는 mask(기본 프로필과 다른 이름,
 	// 형식이 틀린 이름, 마스킹이 꺼져 있음)면 대상 API 를 부르기 전에 끝낸다 (mask.go)

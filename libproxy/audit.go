@@ -54,6 +54,8 @@ type auditRecord struct {
 	status int
 	bytes  int
 	result string
+	// 인증을 통과했는지. 그 전에는 주소를 짧게만 읽는다(maxUnauthenticatedURLBytes)
+	authenticated bool
 	// mask.go - 이 호출에 쓴 프로필, 마스킹 서비스가 알려 준 가린 건수, 기본 프로필(PROXYSCOTCH_MASK_DEFAULT)로 정했는지,
 	// 마스킹 서비스가 원문을 통과시켰는지(X-PII-Passthrough: true)
 	maskProfile     string
@@ -115,7 +117,11 @@ func (a *auditRecord) emit() {
 	if a.skip {
 		return
 	}
-	masked, host := maskAuditURL(a.target)
+	limit := maxUnauthenticatedURLBytes
+	if a.authenticated {
+		limit = maxMaskBytes
+	}
+	masked, host := maskAuditURL(a.target, limit)
 	line, err := json.Marshal(auditLine{
 		Audit:     "hoppscotch",
 		Timestamp: a.start.UTC().Format(time.RFC3339Nano),
@@ -212,10 +218,12 @@ func siemSource(raw string) string {
 // maskAuditURL 은 기록용 URL 과 호스트를 돌려준다. 비밀 값은 응답 헤더와 같은 규칙(maskSecretText, headermask.go)으로 가린다.
 // 호스트는 가리기 전의 주소에서 꺼낸다 - 가린 주소에서 꺼내면 호출자가 비밀 값처럼 생긴 호스트로 목적지를 기록에서 지울 수 있다.
 // 기록에는 userinfo 와 fragment 를 통째로 지운다. 파싱하지 못하면 쿼리를 통째로 버린다(값을 남기지 않는 쪽으로 실패).
-func maskAuditURL(raw string) (string, string) {
+// limit 보다 긴 주소는 자세히 읽지 않고 스킴과 호스트만 남긴다.
+func maskAuditURL(raw string, limit int) (string, string) {
 	if raw == "" {
 		return "", ""
 	}
+	raw = cutLongURL(raw, limit)
 	target, targetErr := url.Parse(raw)
 	host := ""
 	if targetErr == nil {
@@ -242,7 +250,12 @@ func maskAuditURL(raw string) (string, string) {
 
 // logURL 은 업스트림 텍스트 로그에 찍는 URL 을 Audit 줄과 같은 규칙으로 가린다.
 func logURL(raw string) string {
-	masked, _ := maskAuditURL(raw)
+	return logURLUpTo(raw, maxMaskBytes)
+}
+
+// logURLUpTo 는 limit 보다 긴 주소를 호스트만 남기고 기록한다.
+func logURLUpTo(raw string, limit int) string {
+	masked, _ := maskAuditURL(raw, limit)
 	return sanitizeLogInput(masked)
 }
 
