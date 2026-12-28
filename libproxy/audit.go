@@ -17,6 +17,7 @@ package libproxy
 //
 // 응답 본문을 가리는 호출은 Audit 줄 끝에 mask_profile · masked_total 을 더 쓰고, PROXYSCOTCH_MASK_DEFAULT 의 프로필로 가린 호출은
 // mask_default: true 도 쓴다. 마스킹 서비스가 원문을 통과시켰다고 알린 호출은 mask_passthrough: true 를 쓴다(SIEM 줄에는 싣지 않는다).
+// 이름 찾기를 켠 배포(PROXYSCOTCH_MASK_NAMES)는 어디까지 읽었는지를 mask_names 에 쓴다(complete · partial · failed · missing 등. SIEM 줄에는 없다).
 // 모두 mask.go 에 설명이 있다. 마스킹 실패는 result=mask_error 이고 SIEM 줄은 그대로 아래 규칙을 따라 error 다.
 // 기본 프로필과 다른 mask 를 거절한 호출은 result=denied_mask_profile 이고 SIEM 줄에서는 denied 다.
 
@@ -60,6 +61,7 @@ type auditRecord struct {
 	maskedTotal     *int
 	maskDefault     bool
 	maskPassthrough bool
+	maskNames       string // 이름 찾기가 어디까지 했는지(X-PII-Names)
 }
 
 type auditLine struct {
@@ -81,6 +83,7 @@ type auditLine struct {
 	MaskedTotal     *int   `json:"masked_total,omitempty"`
 	MaskDefault     bool   `json:"mask_default,omitempty"`
 	MaskPassthrough bool   `json:"mask_passthrough,omitempty"`
+	MaskNames       string `json:"mask_names,omitempty"`
 }
 
 // siemLine 은 감사 수집 계약 형식이다. 첫 키가 siem_audit 이어야 수집되므로 키 순서를 struct 로 고정한다(map 은 키를 정렬한다).
@@ -135,6 +138,7 @@ func (a *auditRecord) emit() {
 		MaskedTotal:     a.maskedTotal,
 		MaskDefault:     a.maskDefault,
 		MaskPassthrough: a.maskPassthrough,
+		MaskNames:       a.maskNames,
 	})
 	if err != nil {
 		ErrorLogger.Printf("Failed to encode audit line: %v", err)

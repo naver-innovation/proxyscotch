@@ -156,9 +156,11 @@ func maskLikeServiceWithKey(key string) func(w http.ResponseWriter, r *http.Requ
 func withMask(t *testing.T, base string) {
 	t.Helper()
 	t.Setenv("PROXYSCOTCH_ALLOW_LOOPBACK_TARGETS", "true") // 가짜 대상이 127.0.0.1 이다
-	oldURL, oldTimeout, oldToken, oldDefault := maskURL, maskTimeout, maskToken, maskDefault
-	maskURL, maskTimeout, maskToken, maskDefault = base, 6*time.Second, "", ""
-	t.Cleanup(func() { maskURL, maskTimeout, maskToken, maskDefault = oldURL, oldTimeout, oldToken, oldDefault })
+	oldURL, oldTimeout, oldToken, oldDefault, oldNames := maskURL, maskTimeout, maskToken, maskDefault, maskNames
+	maskURL, maskTimeout, maskToken, maskDefault, maskNames = base, 6*time.Second, "", "", false
+	t.Cleanup(func() {
+		maskURL, maskTimeout, maskToken, maskDefault, maskNames = oldURL, oldTimeout, oldToken, oldDefault, oldNames
+	})
 }
 
 // maskResult 는 프록시 호출 한 번의 결과다. 응답 원문, Audit 줄 원문, SIEM 줄 원문, 텍스트 로그를 담는다.
