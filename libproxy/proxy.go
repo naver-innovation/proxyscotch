@@ -781,7 +781,7 @@ func proxyHandler(response http.ResponseWriter, request *http.Request) {
 
 	// [wasl] 가리는 호출은 본문을 마스킹 서비스가 가린 본문으로 바꾼다. 가리지 못하면 원문 대신 오류로 답한다 (mask.go)
 	if maskProfile != "" {
-		masked, maskErr := maskResponse(request.Context(), audit, maskProfile, proxyResponse.StatusCode, proxyResponse.Header, responseBytes, responseData.Headers)
+		masked, maskErr := maskResponse(request.Context(), audit, maskProfile, maskAPI(proxyResponse.Request, requestData.Data, request.MultipartForm), proxyResponse.StatusCode, proxyResponse.Header, responseBytes, responseData.Headers)
 		if maskErr != nil {
 			atomic.AddUint64(&totalErrors, 1)
 			ErrorLogger.Printf("Failed to mask response from %s: %v", logURL(proxyRequest.URL.String()), maskErr)

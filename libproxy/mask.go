@@ -16,6 +16,11 @@ package libproxy
 //   - PROXYSCOTCH_MASK_URL: 마스킹 서비스의 기준 주소(http 또는 https, 예: https://masking.example.com).
 //     비어 있으면 기능이 꺼져 있고, mask 가 든 요청은 대상 API 를 부르기 전에 오류로 끝낸다(가려 달라고 했는데 가릴 수 없다).
 //   - PROXYSCOTCH_MASK_TIMEOUT: 마스킹 호출 1건의 시간 상한(Go duration, 기본 6s - 마스킹 서비스 자체 상한이 5초다).
+//   - PROXYSCOTCH_MASK_NAMES: on 이면 모든 마스킹 호출에 names=on 을 붙여 문장 속의 사람 이름도 찾게 한다. off 이거나 없으면 붙이지 않는다.
+//     그 밖의 값(빈 값도)이거나, on 인데 PROXYSCOTCH_MASK_URL 이 비어 있으면 시작하지 않는다. 마스킹 서비스에 이름 찾기가 없으면
+//     본문이 있는 가리는 호출이 모두 "(Proxy Error) Masking failed: names_unavailable" 로 끝난다.
+//     이름을 다 읽지 못한 답(X-PII-Names 가 partial, failed 등)도 성공이다 - 프로필의 규칙은 이미 걸려 있다. 어디까지 읽었는지는
+//     Audit 줄의 mask_names 에만 남기고 호출자에게는 넘기지 않는다. 가린 본문인데 X-PII-Names 가 없으면 missing, 모르는 값이면 unknown 이다.
 //   - PROXYSCOTCH_MASK_TOKEN_FILE: 마스킹 서비스에 보낼 호출자 키(원래 키)가 든 파일 경로. 앞뒤 공백과 줄바꿈은 뗀다.
 //     시작할 때 한 번 읽고, 설정했는데 읽을 수 없거나 비었으면 시작하지 않는다. 키는 마스킹 호출에만 Authorization: Bearer <키> 로
 //     싣고 대상 API 로는 보내지 않으며, 로그와 오류 문구에 남기지 않는다. 파일이 바뀌어도 다시 읽지 않으므로 키를 바꾸면 다시 띄운다.
@@ -31,6 +36,7 @@ package libproxy
 //   - 대상 응답 본문을 다 읽은 직후, banned-outputs 치환과 base64 변환(wantsBinary)보다 앞에서 POST <주소>/v1/mask?profile=<프로필> 로
 //     본문을 넘긴다. 대상의 상태 코드와 관계없이 부른다(오류 응답에도 개인정보가 있을 수 있다). 본문이 비었으면 부르지 않고 0건으로 친다.
 //     대상 응답의 Content-Type 과 Content-Encoding(값 전부)을 그대로 넘긴다. 처리 방식은 마스킹 서비스가 정한다.
+//     응답을 준 API 의 메서드와 쿼리 없는 주소를 X-PII-API 로 알린다(maskapi.go).
 //     압축된 채로 온 본문은 마스킹 서비스가 415 로 거절하므로 오류다. 가리는 호출은 Accept-Encoding 을 지우므로, 압축된 채로 오는 것은
 //     대상이 요청하지 않은 압축(br, deflate 등)을 보낸 경우다 - Go 클라이언트는 자기가 요청한 gzip 만 푼다.
 //     JSON · 글이 아닌 본문(이진 응답)은 마스킹 서비스 설정에 따라 415 로 거절하거나(오류) 원문을 통과시킨다(X-PII-Passthrough: true,
@@ -83,6 +89,7 @@ var (
 	maskTimeout = 6 * time.Second
 	maskToken   string // 마스킹 서비스에 보낼 호출자 키. 비어 있으면 Authorization 헤더를 보내지 않는다. 어디에도 기록하지 않는다
 	maskDefault string // 모든 호출에 쓰는 프로필(PROXYSCOTCH_MASK_DEFAULT). 비어 있으면 mask 를 요청한 호출만 가린다
+	maskNames   bool   // 마스킹 호출에 names=on 을 붙인다(PROXYSCOTCH_MASK_NAMES)
 	maskClient  = &http.Client{
 		Transport: maskTransport(),
 		// 3xx 도 200 이 아니므로 실패다. 따라가면 본문을 다른 곳에 다시 보낼 수 있다.
@@ -94,6 +101,9 @@ var (
 
 	// 마스킹 응답에서 호출자에게 넘기는 헤더
 	maskResponseHeaders = []string{"X-PII-Profile", "X-PII-Masked-Total", "X-PII-Masked", "X-PII-Passthrough"}
+
+	// 이름 찾기가 어디까지 했는지 알리는 X-PII-Names 의 값. Audit 줄에는 이 낱말만 남긴다
+	maskNamesStatus = map[string]bool{"complete": true, "unjudged": true, "partial": true, "partial-unjudged": true, "failed": true}
 )
 
 // maskTransport 는 기본 transport 에서 프록시만 뺀다. 마스킹 서비스는 egress 프록시(목적지 allowlist)를 거치지 않고 바로 부른다.
@@ -140,6 +150,19 @@ func parseMaskDefault(raw string, set bool, baseURL string) (string, error) {
 	return raw, nil
 }
 
+// parseMaskNames 는 PROXYSCOTCH_MASK_NAMES 를 확인한다. set 은 환경 변수가 있는지다. 빈 값을 꺼짐으로 읽지 않는 까닭은 parseMaskDefault 와 같다.
+func parseMaskNames(raw string, set bool, baseURL string) (bool, error) {
+	switch {
+	case !set || raw == "off":
+		return false, nil
+	case raw != "on":
+		return false, fmt.Errorf("PROXYSCOTCH_MASK_NAMES must be on or off, got %q", raw)
+	case baseURL == "":
+		return false, fmt.Errorf("PROXYSCOTCH_MASK_NAMES is on but PROXYSCOTCH_MASK_URL is empty; set PROXYSCOTCH_MASK_URL to the masking service")
+	}
+	return true, nil
+}
+
 // readMaskToken 은 PROXYSCOTCH_MASK_TOKEN_FILE 의 키를 읽는다. 앞뒤 공백과 줄바꿈은 뗀다. 오류 문구에 파일 내용은 싣지 않는다.
 func readMaskToken(path string) (string, error) {
 	b, err := os.ReadFile(path)
@@ -154,7 +177,7 @@ func readMaskToken(path string) (string, error) {
 }
 
 // initMaskFromEnv 는 PROXYSCOTCH_MASK_URL 이 있을 때만 마스킹을 켠다. 값이 잘못됐거나, PROXYSCOTCH_MASK_TOKEN_FILE 을 설정했는데
-// 읽을 수 없거나 비었거나, PROXYSCOTCH_MASK_DEFAULT 가 잘못됐으면 기동을 멈춘다(조용히 꺼진 채로, 또는 키 없이 뜨지 않게).
+// 읽을 수 없거나 비었거나, PROXYSCOTCH_MASK_DEFAULT 나 PROXYSCOTCH_MASK_NAMES 가 잘못됐으면 기동을 멈춘다(조용히 꺼진 채로, 또는 키 없이 뜨지 않게).
 func initMaskFromEnv() {
 	u, timeout, err := parseMaskEnv(os.Getenv("PROXYSCOTCH_MASK_URL"), os.Getenv("PROXYSCOTCH_MASK_TIMEOUT"))
 	if err != nil {
@@ -165,13 +188,18 @@ func initMaskFromEnv() {
 	if err != nil {
 		ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
 	}
+	rawNames, namesSet := os.LookupEnv("PROXYSCOTCH_MASK_NAMES")
+	names, err := parseMaskNames(rawNames, namesSet, u)
+	if err != nil {
+		ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
+	}
 	token := ""
 	if path := os.Getenv("PROXYSCOTCH_MASK_TOKEN_FILE"); path != "" {
 		if token, err = readMaskToken(path); err != nil {
 			ErrorLogger.Fatal(sanitizeLogInput(err.Error()))
 		}
 	}
-	maskURL, maskTimeout, maskToken, maskDefault = u, timeout, token, profile
+	maskURL, maskTimeout, maskToken, maskDefault, maskNames = u, timeout, token, profile, names
 	if maskURL != "" {
 		key := "no key (PROXYSCOTCH_MASK_TOKEN_FILE is not set)"
 		if maskToken != "" {
@@ -180,6 +208,9 @@ func initMaskFromEnv() {
 		which := "for calls that ask for it"
 		if maskDefault != "" {
 			which = fmt.Sprintf("for every proxied call with profile %q (PROXYSCOTCH_MASK_DEFAULT; other profiles are rejected)", maskDefault)
+		}
+		if maskNames {
+			key += ", names=on (PROXYSCOTCH_MASK_NAMES)"
 		}
 		InfoLogger.Printf("Response masking enabled %s: %s, timeout %s, %s", which, logURL(maskURL), maskTimeout, key)
 	}
@@ -278,13 +309,14 @@ func stripMaskRequestHeaders(h http.Header) {
 }
 
 // maskResponse 는 대상 응답 본문을 마스킹 서비스가 가린 본문으로 바꾸고, 돌려줄 headers(headerToArray 결과)를 고친다.
+// api 는 응답을 준 요청의 maskAPI 값이고 비어 있을 수 있다.
 // 오류를 돌려주면 원문은 어디에도 내보내지 말고 오류의 message() 로 답한다.
 // 대상이 일부만 보냈으면(206 또는 Content-Range) 마스킹 서비스를 부르지 않고 실패다 - 조각마다 따로 가리면 값을 찾지 못한다.
-func maskResponse(ctx context.Context, a *auditRecord, profile string, status int, upstream http.Header, body []byte, headers map[string]string) ([]byte, *maskError) {
+func maskResponse(ctx context.Context, a *auditRecord, profile, api string, status int, upstream http.Header, body []byte, headers map[string]string) ([]byte, *maskError) {
 	if status == http.StatusPartialContent || len(upstream.Values("Content-Range")) > 0 {
 		return nil, &maskError{code: "partial_content", reason: "target sent a partial response (206 or Content-Range)"}
 	}
-	masked, pii, err := callMaskService(ctx, profile, upstream, body)
+	masked, pii, names, err := callMaskService(ctx, profile, api, upstream, body)
 	if err != nil {
 		return nil, err
 	}
@@ -303,14 +335,19 @@ func maskResponse(ctx context.Context, a *auditRecord, profile string, status in
 		a.maskedTotal = &n
 	}
 	// callMaskService 가 값을 확인했다(없음, true, false 중 하나)
+	a.maskNames = names
 	a.maskPassthrough = pii["x-pii-passthrough"] == "true"
 	return masked, nil
 }
 
 // newMaskRequest 는 마스킹 서비스로 보내는 요청을 만든다. 마스킹 호출은 모두 이 함수로 만든다.
 // 호출자 키(Authorization: Bearer)는 여기서만 싣는다 - 대상 API 로 가는 요청은 따로 만들므로 키가 실리지 않는다.
-func newMaskRequest(ctx context.Context, profile string, upstream http.Header, body []byte) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, maskURL+"/v1/mask?profile="+url.QueryEscape(profile), bytes.NewReader(body))
+func newMaskRequest(ctx context.Context, profile, api string, upstream http.Header, body []byte) (*http.Request, error) {
+	target := maskURL + "/v1/mask?profile=" + url.QueryEscape(profile)
+	if maskNames {
+		target += "&names=on"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +356,9 @@ func newMaskRequest(ctx context.Context, profile string, upstream http.Header, b
 			req.Header[k] = append([]string(nil), v...)
 		}
 	}
+	if api != "" {
+		req.Header.Set(maskAPIHeader, api)
+	}
 	if maskToken != "" {
 		req.Header.Set("Authorization", "Bearer "+maskToken)
 	}
@@ -326,52 +366,64 @@ func newMaskRequest(ctx context.Context, profile string, upstream http.Header, b
 }
 
 // callMaskService 는 본문을 마스킹 서비스에 한 번 넘겨 가린 본문과 넘겨줄 X-PII-* 헤더(소문자 이름)를 받는다.
-func callMaskService(ctx context.Context, profile string, upstream http.Header, body []byte) ([]byte, map[string]string, *maskError) {
+// names 는 이름 찾기를 켰을 때 그 상태 한 낱말이다(통과한 본문이나 빈 본문에는 없다).
+func callMaskService(ctx context.Context, profile, api string, upstream http.Header, body []byte) (out []byte, pii map[string]string, names string, failed *maskError) {
 	if len(body) == 0 {
-		return body, map[string]string{"x-pii-profile": profile, "x-pii-masked-total": "0"}, nil
+		return body, map[string]string{"x-pii-profile": profile, "x-pii-masked-total": "0"}, "", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, maskTimeout)
 	defer cancel()
-	req, err := newMaskRequest(ctx, profile, upstream, body)
+	req, err := newMaskRequest(ctx, profile, api, upstream, body)
 	if err != nil {
-		return nil, nil, &maskError{reason: logErr(err).Error()}
+		return nil, nil, "", &maskError{reason: logErr(err).Error()}
 	}
 	resp, err := maskClient.Do(req)
 	if err != nil {
-		return nil, nil, &maskError{reason: logErr(err).Error()}
+		return nil, nil, "", &maskError{reason: logErr(err).Error()}
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
 			ErrorLogger.Printf("Failed to close masking response body: %v", err)
 		}
 	}()
-	out, err := io.ReadAll(resp.Body)
+	out, err = io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, nil, &maskError{reason: "reading the masking response: " + err.Error()}
+		return nil, nil, "", &maskError{reason: "reading the masking response: " + err.Error()}
 	}
 	if resp.StatusCode != http.StatusOK {
 		reason := "masking service answered " + strconv.Itoa(resp.StatusCode)
 		if resp.StatusCode == http.StatusUnauthorized && maskToken == "" {
 			reason += " (PROXYSCOTCH_MASK_TOKEN_FILE is not set)"
 		}
-		return nil, nil, &maskError{code: maskServiceErrorCode(out), status: resp.StatusCode, reason: reason}
+		return nil, nil, "", &maskError{code: maskServiceErrorCode(out), status: resp.StatusCode, reason: reason}
 	}
 	// 정확히 한 번 와서 같을 때만 믿는다. 두 번 오면 Get 은 첫 값만 보므로, 다른 값이 함께 와도 통과해 버린다.
 	if got := resp.Header.Values("X-PII-Profile"); len(got) != 1 || got[0] != profile {
-		return nil, nil, &maskError{reason: "masking service did not answer with exactly one X-PII-Profile equal to the requested profile"}
+		return nil, nil, "", &maskError{reason: "masking service did not answer with exactly one X-PII-Profile equal to the requested profile"}
 	}
 	// 원문을 통과시켰는지도 같은 기준으로 본다. 두 번 오거나 true · false 가 아니면 받은 본문이 가린 것인지 원문인지 알 수 없어
 	// Audit 줄에 바르게 적을 수 없다. 첫 값만 보면 false 뒤에 true 가 와도 가린 것으로 적어 버린다.
 	if !validMaskPassthrough(resp.Header.Values("X-PII-Passthrough")) {
-		return nil, nil, &maskError{reason: "masking service answered an X-PII-Passthrough that is not exactly one true or false"}
+		return nil, nil, "", &maskError{reason: "masking service answered an X-PII-Passthrough that is not exactly one true or false"}
 	}
-	pii := map[string]string{}
+	pii = map[string]string{}
 	for _, k := range maskResponseHeaders {
 		if v := resp.Header.Get(k); v != "" {
 			pii[strings.ToLower(k)] = v
 		}
 	}
-	return out, pii, nil
+	// 이름 찾기의 상태는 기록에만 쓰므로 계약과 달라도 실패가 아니다
+	if maskNames {
+		switch v := resp.Header.Values("X-PII-Names"); {
+		case len(v) == 1 && maskNamesStatus[v[0]]:
+			names = v[0]
+		case len(v) > 0:
+			names = "unknown"
+		case pii["x-pii-passthrough"] != "true":
+			names = "missing" // 가린 본문에는 늘 있어야 한다. 원문을 통과시킨 본문에는 없는 것이 맞다
+		}
+	}
+	return out, pii, names, nil
 }
 
 // validMaskPassthrough 는 마스킹 응답의 X-PII-Passthrough 값이 계약대로인지 본다. 없거나(가렸다), 정확히 한 번 온 true(원문 통과)
